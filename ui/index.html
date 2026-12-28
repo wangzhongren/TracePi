@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="local" content="__LOCAL_TOKEN__" />
+    <title>TracePi · Windows 逆向分析</title>
+    <link rel="icon" href="/logo.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/ui.js"></script>
+  </head>
+  <body>
+    <aside id="side">
+      <div class="brand"><img src="/logo.svg" alt="" />TracePi</div>
+      <button class="primary new" data-act="new"><i data-i="plus"></i>新建分析</button>
+      <div class="list-head">
+        分析记录<button class="icon" data-act="search" aria-label="搜索分析记录">
+          <i data-i="search"></i>
+        </button>
+      </div>
+      <input id="filter" placeholder="搜索文件名" hidden />
+      <div id="history"></div>
+      <footer>
+        <button data-act="demo"><i data-i="box"></i>示例程序</button>
+        <button data-act="help"><i data-i="help"></i>使用说明</button>
+        <button data-act="settings"><i data-i="settings"></i>模型设置</button>
+      </footer>
+    </aside>
+    <div class="work">
+      <header>
+        <button class="icon" data-act="sidebar" aria-label="切换侧栏"><i data-i="panel"></i></button>
+        <span class="divide"></span><b>分析工作台</b>
+        <div id="crumb"></div>
+        <span class="spacer"></span>
+        <button id="focus" data-act="focus" hidden></button>
+        <span class="service"><span class="green-dot"></span>本地服务在线</span>
+        <span class="divide"></span>
+        <button data-act="settings" class="pill" id="model"></button>
+      </header>
+      <main id="main"><p class="waiting">正在连接 Pi…</p></main>
+    </div>
+    <div role="status" id="toast" hidden></div>
+    <dialog id="modal"></dialog>
+  </body>
+</html>

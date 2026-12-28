@@ -1,0 +1,17 @@
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+cases/
+.local/
+.env
+.env.*
+!.env.example
+.pi/settings.json
+.pi/auth.json
+.pi/models.json
+*.log
+*.exe
+*.obj
+*.pdb
+*.ilk
