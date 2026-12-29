@@ -1,7 +1,8 @@
 import { createServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { readFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import {
@@ -183,8 +184,92 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
   };
 }
 
-export async function start({ dir, port = 0, open = false, settingsDir, sampleInterval = 2000 } = {}) {
+function freeLocalPort() {
+  return new Promise((ok, fail) => {
+    const probe = createNetServer();
+    probe.once("error", fail);
+    probe.listen(0, "127.0.0.1", () => {
+      const { port } = probe.address();
+      probe.close(() => ok(port));
+    });
+  });
+}
+
+// 通过 PowerShell 的 Start-Process -Verb RunAs 触发 UAC，以管理员身份重新启动 TracePi（新端口、独立控制台窗口）。
+// 用户取消或拒绝 UAC 时 PowerShell 以非零退出码结束，不启动任何进程。
+export function elevateCommand(port) {
+  const quote = (v) => "'" + String(v).replace(/'/g, "''") + "'";
+  const args = '"' + join(root, "start.mjs") + '" --port ' + port + " --no-open";
+  return (
+    "try { Start-Process -FilePath " +
+    quote(process.execPath) +
+    " -ArgumentList " +
+    quote(args) +
+    " -Verb RunAs -WorkingDirectory " +
+    quote(root) +
+    " -ErrorAction Stop; exit 0 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }"
+  );
+}
+
+function launchElevated(port) {
+  return new Promise((ok) => {
+    const shell = spawn(
+      join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", elevateCommand(port)],
+      { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] },
+    );
+    let err = "",
+      done = false;
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      ok(result);
+    };
+    const timer = setTimeout(() => {
+      shell.kill();
+      finish({ ok: false, error: "等待管理员权限确认超时，请重试。" });
+    }, 120000);
+    shell.stderr.on("data", (d) => (err += d));
+    shell.once("error", () => finish({ ok: false, error: "无法发起管理员权限请求（PowerShell 不可用）。" }));
+    shell.once("close", (code) => {
+      if (code === 0) return finish({ ok: true });
+      finish({
+        ok: false,
+        error: "未获得管理员权限：UAC 确认被取消或被拒绝。" + (err.trim() ? "（" + err.trim().slice(0, 160) + "）" : ""),
+      });
+    });
+  });
+}
+
+async function waitForServer(origin, ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    try {
+      const r = await fetch(origin + "/", { signal: AbortSignal.timeout(1500) });
+      if (r.ok) return true;
+    } catch {}
+    await new Promise((ok) => setTimeout(ok, 300));
+  }
+  return false;
+}
+
+export async function start({ dir, port = 0, open = false, settingsDir, sampleInterval = 2000, exitOnHandoff = false } = {}) {
   const flow = new Workflow(dir);
+  // 样本要求 requireAdministrator 时只有 TracePi 自身提权后才能被 Frida spawn；whoami 的完整性级别 SID 判断当前是否管理员。
+  // 必须用 System32 下的绝对路径，避免 PATH 中 Git 等自带的 Unix whoami 抢先。
+  const elevated = (() => {
+    if (process.platform !== "win32") return undefined;
+    try {
+      const exe = join(process.env.SystemRoot || "C:\\Windows", "System32", "whoami.exe");
+      const out =
+        spawnSync(exe, ["/groups"], { encoding: "latin1", windowsHide: true, timeout: 5000 }).stdout || "";
+      const sid = /S-1-16-(\d+)/.exec(out);
+      return sid ? Number(sid[1]) >= 12288 : undefined;
+    } catch {
+      return undefined;
+    }
+  })();
   const settings = new ModelSettings(settingsDir ?? (dir ? join(dir, ".settings") : join(root, ".local")));
   const pi = await createPi(flow, settings);
   let selectedId = flow.history().find((h) => !h.example && (h.phase === "ended" || h.turns > 0))?.id;
@@ -221,6 +306,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
     settings: settings.publicInfo(),
     thinking: thinkingInfo(),
     preferred: pi.preferred,
+    elevated,
     demo: existsSync(demo),
   });
 
@@ -535,6 +621,19 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
           selectedId = c.id;
           return state(c);
         }
+        case "elevate": {
+          if (elevated) return { origin };
+          if (flow.pending) throw Error("请先停止当前观测并生成报告。");
+          const nextPort = await freeLocalPort();
+          const started = await launchElevated(nextPort);
+          if (!started.ok) throw Error(started.error);
+          const nextOrigin = "http://127.0.0.1:" + nextPort;
+          if (!(await waitForServer(nextOrigin, 60000)))
+            throw Error("以管理员身份启动的 TracePi 未在预期时间内就绪，请查看新的命令窗口或手动右键「启动工作台.cmd」以管理员身份运行。");
+          // 页面跳转到新实例后，旧的非提权服务退出，避免同时运行两份。
+          if (exitOnHandoff) setTimeout(() => process.exit(0), 5000);
+          return { origin: nextOrigin };
+        }
         case "observe": {
           if (a.confirm !== true) throw Error("需要明确确认启动程序。");
           if (
@@ -818,5 +917,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  await start({ open: !process.argv.includes("--no-open") });
+  const at = process.argv.indexOf("--port");
+  const port = at > 0 && /^\d+$/.test(process.argv[at + 1] || "") ? Number(process.argv[at + 1]) : 0;
+  await start({ port, open: !process.argv.includes("--no-open"), exitOnHandoff: true });
 }

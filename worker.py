@@ -8,7 +8,6 @@ import threading
 import time
 
 sys.stdout.reconfigure(encoding="utf-8")
-LIMIT = 128 * 1024 * 1024
 
 
 def pick():
@@ -32,19 +31,44 @@ def read_target(filename):
     if len(path.drive) != 2 or not path.is_file() or path.suffix.lower() != ".exe":
         raise ValueError("第一版支持本地 Windows EXE 文件。")
     with path.open("rb") as f:
-        data = f.read(LIMIT + 1)
-    if len(data) > LIMIT:
-        raise ValueError("样本超过 128 MiB。")
-    return path, data, hashlib.sha256(data).hexdigest()
+        size = os.fstat(f.fileno()).st_size
+        sha = hashlib.file_digest(f, "sha256").hexdigest()
+    return path, sha, size
 
 
 def label(value):
     return (value or b"").split(b"\0")[0][:100].decode("ascii", "replace")
 
 
-def inspect(path, data, sha):
+def execution_level(pe):
+    """读取 RT_MANIFEST 的 requestedExecutionLevel：requireAdministrator / highestAvailable / asInvoker；无清单返回 None。"""
     import pefile
-    with pefile.PE(data=data, fast_load=True) as pe:
+    import re
+    try:
+        pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
+        root = getattr(pe, "DIRECTORY_ENTRY_RESOURCE", None)
+        for kind in getattr(root, "entries", []):
+            if kind.struct.Name & 0x80000000 or kind.struct.Id != 24:
+                continue
+            for name in kind.directory.entries:
+                for lang in name.directory.entries:
+                    manifest = pe.get_data(lang.data.struct.OffsetToData,
+                                           min(lang.data.struct.Size, 65536))
+                    if b"requestedExecutionLevel" not in manifest:
+                        return "asInvoker"
+                    match = re.search(rb"""requestedExecutionLevel[^>]*\blevel\s*=\s*["']([^"']+)["']""",
+                                      manifest, re.IGNORECASE)
+                    level = match.group(1).decode("ascii", "replace") if match else "asInvoker"
+                    return level if level in ("asInvoker", "highestAvailable", "requireAdministrator") else "asInvoker"
+            return None
+    except Exception:
+        return None
+    return None
+
+
+def inspect(path, sha, size):
+    import pefile
+    with pefile.PE(str(path), fast_load=True) as pe:
         h, opt = pe.FILE_HEADER, pe.OPTIONAL_HEADER
         if not 0 < h.NumberOfSections <= 96 or len(pe.sections) != h.NumberOfSections:
             raise ValueError("PE 区段表异常。")
@@ -64,10 +88,11 @@ def inspect(path, data, sha):
         for dll in entries[:128]:
             names = [label(i.name) if i.name else "#" + str(i.ordinal) for i in dll.imports[:200]]
             imports.append(dict(name=label(dll.dll), count=len(dll.imports), symbols=names))
-        return dict(name=path.name, path=str(path), sha=sha, bytes=len(data),
+        return dict(name=path.name, path=str(path), sha=sha, bytes=size,
                     arch={0x14c: "x86", 0x8664: "x64", 0xaa64: "arm64"}[h.Machine],
                     format="PE32+" if opt.Magic == 0x20b else "PE32",
                     subsystem="Windows GUI" if opt.Subsystem == 2 else "Windows Console",
+                    elevation=execution_level(pe),
                     entry=opt.AddressOfEntryPoint, image=opt.SizeOfImage,
                     sections=sections, imports=imports, importTotal=len(entries),
                     importCount=sum(len(d.imports) for d in entries),
@@ -313,9 +338,9 @@ def main():
     command = sys.argv[1]
     if command == "pick":
         return pick()
-    path, data, sha = read_target(sys.argv[2])
+    path, sha, size = read_target(sys.argv[2])
     if command == "static":
-        return inspect(path, data, sha)
+        return inspect(path, sha, size)
     if command == "watch":
         return observe(path, sha, sys.argv[3])
     raise ValueError("无效操作")

@@ -385,6 +385,10 @@ h1 {
   padding: 2px 7px;
   white-space: nowrap;
 }
+.badge.admin {
+  background: #fff2df;
+  color: #995319;
+}
 .meta {
   gap: 6px;
   margin-top: 3px;

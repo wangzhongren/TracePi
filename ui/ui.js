@@ -147,10 +147,12 @@ narrow.addEventListener("change", () => {
   panelOpen = !narrow.matches;
   syncPanels();
 });
+const needsAdmin = (x) => x?.elevation === "requireAdministrator" || x?.elevation === "highestAvailable";
+const elevationLabels = { asInvoker: "普通权限", highestAvailable: "以最高可用权限运行", requireAdministrator: "需要管理员权限" };
 function sampleHeader() {
   if (!c) return "";
   return `<div class="file"><span class="fileico">${icon("binary")}</span>
-    <div class="name"><div class="row"><h1 title="${esc(s.path)}">${esc(s.name)}</h1>${c.example ? '<span class="badge">示例</span>' : ""}</div>
+    <div class="name"><div class="row"><h1 title="${esc(s.path)}">${esc(s.name)}</h1>${c.example ? '<span class="badge">示例</span>' : ""}${needsAdmin(s) ? '<span class="badge admin" title="程序清单要求提升权限；需以管理员身份运行 TracePi 才能用 Frida 启动">需要管理员权限</span>' : ""}</div>
     <div class="meta">${esc(s.format)}<i></i>${esc(s.arch)}<i></i>${bytes(s.bytes)}<i></i>${esc(s.subsystem)}</div></div>
     <button class="icon" data-act="hash" aria-label="复制 SHA-256" title="复制 SHA-256 · ${esc(s.sha)}">${icon("copy")}</button></div>`;
 }
@@ -162,6 +164,14 @@ function monitorTitle() {
 }
 function sampleText() {
   return `${c.dynamic.samples} 次采样 · ${Math.floor(c.dynamic.elapsed / 1000)} 秒`;
+}
+function errorBanner() {
+  if (!c.error) return "";
+  const elevate =
+    data?.elevated === false && (needsAdmin(s) || /0x2e4|管理员权限/.test(c.error))
+      ? ' <button class="outline" type="button" data-act="frida-elevate">以管理员身份重新启动</button>'
+      : "";
+  return `<p class="bad">上次启动失败：${esc(c.error)}${elevate}</p>`;
 }
 function observationControls() {
   if (!c) return "";
@@ -177,9 +187,9 @@ function observationControls() {
     : "";
   if (c.phase === "complete")
     return `<div class="row status-line"><span class="intro good">${icon("done")}报告已生成 · 任务仍可继续分析</span><span class="spacer"></span>${download}</div>
-      ${c.error ? `<p class="bad">上次启动失败：${esc(c.error)}</p>` : ""}
+      ${errorBanner()}
       <p class="muted status-line">打开「Frida」开关可再次确认运行并在同一任务里继续观测；停止时会按最新记录重新生成报告并更新测试。</p>`;
-  if (c.error) return `<p class="bad">上次启动失败：${esc(c.error)}</p>`;
+  if (c.error) return errorBanner();
   return "";
 }
 function render() {
@@ -234,7 +244,7 @@ function imports() {
   return `<section class="card"><div class="card-head">${icon("link")}<h2>导入表</h2><span class="count">${s.importTotal}</span><span class="spacer"></span><span class="muted">${s.importCount} 个导入符号</span></div>
   ${s.imports.map((i) => `<details><summary>${icon("right")}<b>${esc(i.name)}</b><span class="spacer"></span><span class="muted">${i.count} 个符号</span></summary><div class="symbols">${i.symbols.map((n) => "<code>" + esc(n) + "</code>").join("")}${i.symbols.length < i.count ? "仅列出前 200 个" : ""}</div></details>`).join("") || '<div class="text">未解析到普通导入项。</div>'}
   ${s.importTotal > 128 ? '<div class="text">仅展示前 128 个库。</div>' : ""}</section>
-  <section class="card"><div class="card-head">${icon("file")}<h2>文件信息</h2></div><div class="text"><p>入口 RVA　${hex(s.entry)}　 ·　 映像大小　${bytes(s.image)}</p><p>路径　${esc(s.path)}</p><p>SHA-256　<code>${esc(s.sha)}</code></p></div></section>`;
+  <section class="card"><div class="card-head">${icon("file")}<h2>文件信息</h2></div><div class="text"><p>入口 RVA　${hex(s.entry)}　 ·　 映像大小　${bytes(s.image)}</p>${s.elevation ? `<p>执行级别　${esc(s.elevation)}${elevationLabels[s.elevation] ? `（${esc(elevationLabels[s.elevation])}）` : ""}</p>` : ""}<p>路径　${esc(s.path)}</p><p>SHA-256　<code>${esc(s.sha)}</code></p></div></section>`;
 }
 const thinkingLabels = { off: "关闭", minimal: "极低", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高" };
 function thinkingSelect() {
@@ -259,7 +269,7 @@ function fridaSwitch() {
   const on = live();
   const canStart = !!c && ["static", "failed", "complete", "ended"].includes(c.phase);
   const disabled = !on && !canStart;
-  const title = !c
+  let title = !c
     ? "请先选择程序"
     : on
       ? "关闭：停止 Frida 观测并生成报告（默认保留程序运行）"
@@ -268,6 +278,8 @@ function fridaSwitch() {
         : c.phase === "ended"
           ? "重新打开：再次确认运行并启动 Frida"
           : "打开并确认后：用 Frida Spawn 在本机运行程序（无沙箱）";
+  if (!on && canStart && needsAdmin(s) && data?.elevated === false)
+    title = "该程序要求管理员权限：打开开关后会请求以管理员身份重新启动 TracePi。" + title;
   return switchHtml("frida-switch", "Frida", on, disabled, title);
 }
 function fridaConfirm() {
@@ -276,10 +288,23 @@ function fridaConfirm() {
   if (!["static", "failed", "complete", "ended"].includes(c.phase)) return;
   const previous = chat.findLast((t) => t.q && !t.action && !t.error)?.q ?? "";
   const again = c.phase === "complete" || c.phase === "ended";
+  // 清单声明需要提升权限，或上次启动因 0x2e4 被拒绝：普通权限下必然失败，直接提供一键提权重启。
+  const adminLevel = needsAdmin(s) ? s.elevation : /0x2e4|管理员权限/.test(c.error || "") ? "" : null;
+  const canElevate = adminLevel !== null && data?.elevated === false;
+  const levelText = adminLevel ? `（${esc(adminLevel)}）` : "";
+  const admin =
+    adminLevel === null
+      ? ""
+      : data?.elevated === true
+        ? `<p class="muted">该程序要求管理员权限${levelText}；TracePi 正以管理员身份运行，可直接启动。</p>`
+        : canElevate
+          ? `<p class="bad">该程序要求管理员权限${levelText}，Frida 以普通权限无法启动它（Win32 错误 740 / 0x2e4）。点击下方按钮后 Windows 会弹出 UAC 确认，同意后 TracePi 将以管理员身份重新启动并回到当前任务，再确认一次即可运行。也可以关闭 TracePi 后右键「启动工作台.cmd」选择「以管理员身份运行」。</p>`
+          : `<p class="bad">该程序要求管理员权限${levelText}；若启动失败（错误 0x2e4），请以管理员身份运行 TracePi。</p>`;
   popup(
     again || c.error ? "重新运行并启动 Frida？" : "在本机运行并启动 Frida？",
     `<p class="target-path" dir="ltr">${esc(s.path)}</p>
     ${c.error ? `<p class="bad">上次启动失败：${esc(c.error)}</p>` : ""}
+    ${admin}
     ${
       again
         ? `<p class="muted">${
@@ -291,14 +316,14 @@ function fridaConfirm() {
     }
     <div class="warning">${icon("alert")}<span>在本机直接运行，无沙箱。程序可读写文件、联网并留下子进程。仅运行可信且获授权的程序。</span></div>
     ${
-      model
+      model && !canElevate
         ? `<label class="review"><input id="fridaReview" type="checkbox">同时使用 Pi 研判并写入报告</label>
       <div id="fridaReviewOptions" hidden><input id="fridaGoal" maxlength="350" aria-label="分析目标" placeholder="留空沿用最近的分析问题" value="${esc(previous.slice(0, 350))}">
       <p>将目标和分析证据发送给 ${esc(modelName())}。</p></div>`
         : ""
     }`,
-    "确认运行并启动",
-    "frida-start",
+    canElevate ? "以管理员身份重新启动" : "确认运行并启动",
+    canElevate ? "frida-elevate" : "frida-start",
   );
 }
 async function toggleFrida(el) {
@@ -1234,6 +1259,14 @@ document.addEventListener("click", async (e) => {
     row.classList.add("focus");
     row.scrollIntoView({ block: "nearest" });
     b.classList.add("focus");
+  } else if (a === "frida-elevate") {
+    if (!c) return;
+    const id = c.id;
+    if (modal.open) modal.close();
+    await task("正在请求管理员权限，请在 Windows 提示框中点击「是」…", async () => {
+      const r = await api("elevate");
+      location.href = r.origin + "/?case=" + encodeURIComponent(id) + "&frida=1";
+    });
   } else if (a === "frida-start") {
     if (!c || !["static", "failed", "complete", "ended"].includes(c.phase)) {
       modal.close();
@@ -1292,8 +1325,8 @@ document.addEventListener("click", async (e) => {
   else if (a === "help")
     popup(
       "使用 TracePi",
-      `<p><strong>1　静态分析</strong><br>点击「新建分析」选择本机 EXE（最大 128 MiB）。此阶段只读取文件。点击色块定位区段，展开导入库查看符号。</p>
-  <p><strong>2　Frida 开关</strong><br>聊天框下方的「Frida」开关用于启动和停止观测。打开后核对程序路径并确认，即在本机直接运行程序并启动 Frida，无沙箱，仅运行可信且获授权的程序；再次关闭会停止观测并生成报告（默认保留程序运行）。任务不会锁定：生成报告后重新打开「Frida」开关可再次确认运行并在同一任务里继续观测，停止时会按最新记录重新生成报告并更新测试结果。</p>
+      `<p><strong>1　静态分析</strong><br>点击「新建分析」选择本机 EXE，样本大小不设限制。此阶段只读取文件。点击色块定位区段，展开导入库查看符号。</p>
+  <p><strong>2　Frida 开关</strong><br>聊天框下方的「Frida」开关用于启动和停止观测。打开后核对程序路径并确认，即在本机直接运行程序并启动 Frida，无沙箱，仅运行可信且获授权的程序；再次关闭会停止观测并生成报告（默认保留程序运行）。若程序清单要求管理员权限（requireAdministrator），打开 Frida 开关时会弹出 UAC 请求以管理员身份重新启动 TracePi 并回到当前任务（也可关闭 TracePi 后右键「启动工作台.cmd」以管理员身份运行）。任务不会锁定：生成报告后重新打开「Frida」开关可再次确认运行并在同一任务里继续观测，停止时会按最新记录重新生成报告并更新测试结果。</p>
   <p><strong>3　Frida 注入</strong><br>Frida 运行期间注入自动开启：连接模型后，主聊天可以直接编写 Frida 脚本并通过 frida_inject 注入当前进程，动态获取函数调用、入参、返回值等数据。模型编写的脚本会在目标进程内执行，请先核对脚本内容；脚本错误不影响观测，观测结束后只能查看已回传的数据。</p>
   <p><strong>4　持续功能观察</strong><br>Frida 观测中，在聊天里说出想研究的功能，例如“我要分析导出 PDF 功能”。工作台立即取新快照作为基线，之后后台持续采样并把相邻快照的模块差异写入功能观察表（时间相关，待验证，不等于函数调用）。说“重点看打印相关的变化”可生成新版筛选规则，“再测一次导出 PDF”归档新一轮，“现在分析打印功能”切换目标，“这项操作完成了”结束当前时段并保留 Frida 会话。周期约 2 秒，与页面是否打开无关。</p>
   <p><strong>5　测试与 DLL、测试页面</strong><br>在右侧面板生成观测报告后，从同一份记录生成测试用例（AI 提案或本地默认），结果分为通过、有差异、证据不足；还可把固定的比较规则编译为托管类库 TracePiChecks.dll 与独立测试程序并打开只读独立测试页，支持模块搜索与“仅看变化”筛选。重新观测并停止后，测试结果会按最新记录自动更新。</p>
@@ -1302,8 +1335,13 @@ document.addEventListener("click", async (e) => {
 });
 try {
   bindRecords({ current: () => c, api, refresh: showResult, toast });
-  const initial = await api("state");
+  const query = new URLSearchParams(location.search);
+  const wanted = /^[a-f0-9-]{36}$/.test(query.get("case") || "") ? query.get("case") : "";
+  const initial = await api("state", wanted ? { id: wanted } : {});
   load(initial, ["observing", "ended"].includes(initial.record?.phase) ? 1 : 0);
+  // 以管理员身份重新启动后回到原任务：清理一次性参数，并直接打开运行确认框，再确认一次即可启动。
+  if (wanted || query.has("frida")) window.history.replaceState(null, "", location.pathname);
+  if (query.get("frida") === "1" && c && ["static", "failed", "complete", "ended"].includes(c.phase)) fridaConfirm();
 } catch (e) {
   $("#main").textContent = "无法载入工作台。" + e.message;
 }

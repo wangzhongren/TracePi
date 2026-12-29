@@ -66,7 +66,7 @@ export function worker(action: string, ...args: string[]): Promise<any> {
         proc.kill();
         finish(new Error("操作超时，请重试。"));
       },
-      action === "pick" ? 300000 : 30000,
+      action === "pick" ? 300000 : action === "static" ? 180000 : 30000,
     );
     function finish(error?: Error) {
       if (done) return;
@@ -95,6 +95,25 @@ export function worker(action: string, ...args: string[]): Promise<any> {
   });
 }
 
+// Frida spawn 通过 CreateProcess 启动样本；样本清单声明 requireAdministrator / highestAvailable
+// 而 TracePi 未以管理员身份运行时，CreateProcess 返回 Win32 错误 740（0x2e4），不会弹出 UAC。
+export function spawnFailure(message: string, sample?: { elevation?: string | null }): string {
+  if (!/0x0*2e4\b|ERROR_ELEVATION_REQUIRED/i.test(message)) return message;
+  const level = sample?.elevation;
+  const need = level === "requireAdministrator" || level === "highestAvailable";
+  return (
+    "该程序要求管理员权限" +
+    (need ? `（${level}）` : "") +
+    "，TracePi 未以管理员身份运行时 Frida 无法启动它（Win32 错误 740 / 0x2e4）。请关闭 TracePi 后，右键「启动工作台.cmd」选择「以管理员身份运行」，或在管理员终端执行 node start.mjs，再重新打开 Frida 开关。"
+  );
+}
+
+export const elevationText: Record<string, string> = {
+  requireAdministrator: "（需要管理员权限）",
+  highestAvailable: "（以最高可用权限运行）",
+  asInvoker: "（普通权限）",
+};
+
 type Sample = {
   name: string;
   path: string;
@@ -105,6 +124,7 @@ type Sample = {
   entry: number;
   image: number;
   subsystem: string;
+  elevation?: string | null;
   pefile: string;
   importTotal: number;
   importCount: number;
@@ -289,7 +309,7 @@ function openObserver(sample: Sample) {
         close();
         proc.kill();
       },
-      command ? (object ? 15000 : 8000) : 25000,
+      command ? (object ? 15000 : 8000) : 60000,
     );
     try {
       if (command) proc.stdin.write((typeof command === "string" ? command : JSON.stringify(command)) + "\n");
@@ -507,6 +527,7 @@ export function renderReport(c: Case) {
       s.pefile,
     "",
     "入口 RVA " + hex(s.entry) + "，映像大小 " + s.image + " 字节。",
+    ...(s.elevation ? ["", "执行级别 " + s.elevation + (elevationText[s.elevation] ?? "")] : []),
     "",
     "| 区段 | RVA | 原始字节 | 虚拟字节 | 权限 | 熵 |",
     "|---|---|---:|---:|---|---:|",
@@ -1532,7 +1553,7 @@ export class Workflow {
         ];
       } catch (err) {
         this.disconnect();
-        const message = err instanceof Error ? err.message : "观测启动失败。";
+        const message = spawnFailure(err instanceof Error ? err.message : "观测启动失败。", base.sample);
         if (prior.phase === "complete" || prior.phase === "ended") {
           // 重新启动失败时保留原有快照、报告和测试，只记录失败原因。
           next = {
@@ -1778,6 +1799,7 @@ export function evidence(c: Case) {
       arch: s.arch,
       format: s.format,
       subsystem: s.subsystem,
+      elevation: s.elevation ?? undefined,
       entry: s.entry,
       image: s.image,
       sections: s.sections,

@@ -1,16 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, copyFileSync, appendFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, copyFileSync, appendFileSync, readFileSync, existsSync, statSync, unlinkSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
-import { Workflow, root, demo, compare, evidence, renderReport } from "../.pi/extensions/reverse.ts";
+import { Workflow, root, demo, compare, evidence, renderReport, spawnFailure } from "../.pi/extensions/reverse.ts";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/compat";
 
 mkdirSync(join(root, ".local"), { recursive: true });
 const temp = mkdtempSync(join(root, ".local", "test-"));
 process.env.PI_CODING_AGENT_DIR = join(temp, "pi");
 process.env.OPENAI_API_KEY = "offline-test";
-const { start, createPi } = await import("../start.mjs");
+const { start, createPi, elevateCommand } = await import("../start.mjs");
 
 test("static analysis, phase gate, mismatched ID and consent hash", async () => {
   const flow = new Workflow(join(temp, "static"));
@@ -25,6 +27,78 @@ test("static analysis, phase gate, mismatched ID and consent hash", async () => 
   await assert.rejects(flow.observe(c.id, "wrong"));
   assert.equal(flow.current.report, undefined);
   await assert.rejects(flow.analyze(join(root, "worker.py")));
+});
+
+test("samples larger than 128 MiB are analyzed without a size limit", async (t) => {
+  const flow = new Workflow(join(temp, "large"));
+  const path = join(temp, "大样本.exe");
+  copyFileSync(demo, path);
+  const pad = Buffer.alloc(129 * 1024 * 1024);
+  appendFileSync(path, pad);
+  t.after(() => unlinkSync(path));
+  const c = await flow.analyze(path);
+  assert.equal(c.phase, "static");
+  assert.equal(c.sample.bytes, statSync(path).size);
+  assert.ok(c.sample.bytes > 128 * 1024 * 1024);
+  const sha = createHash("sha256").update(readFileSync(demo)).update(pad).digest("hex");
+  assert.equal(c.sample.sha, sha);
+  assert.ok(c.sample.sections.length > 0);
+  assert.ok(c.sample.imports.length > 0);
+});
+
+test("static analysis reports manifest execution level and explains elevation spawn errors", async () => {
+  const flow = new Workflow(join(temp, "elevation"));
+  const c = await flow.analyze(demo);
+  assert.equal(c.sample.elevation, null);
+  const script = `
+import sys, types
+sys.path.insert(0, sys.argv[1])
+import worker
+
+def leaf(data):
+    return types.SimpleNamespace(data=types.SimpleNamespace(struct=types.SimpleNamespace(OffsetToData=0, Size=len(data))))
+
+class FakePE:
+    def __init__(self, manifest):
+        self.blob = manifest or b""
+        if manifest is None:
+            self.DIRECTORY_ENTRY_RESOURCE = None
+            return
+        named = types.SimpleNamespace(directory=types.SimpleNamespace(entries=[leaf(manifest)]))
+        kind = types.SimpleNamespace(struct=types.SimpleNamespace(Name=0, Id=24), directory=types.SimpleNamespace(entries=[named]))
+        other = types.SimpleNamespace(struct=types.SimpleNamespace(Name=0, Id=3), directory=types.SimpleNamespace(entries=[]))
+        self.DIRECTORY_ENTRY_RESOURCE = types.SimpleNamespace(entries=[other, kind])
+    def parse_data_directories(self, directories=None): pass
+    def get_data(self, rva, size): return self.blob[:size]
+
+cases = {
+    b'<requestedExecutionLevel level="requireAdministrator" uiAccess="false">': "requireAdministrator",
+    b"<requestedExecutionLevel level='highestAvailable'/>": "highestAvailable",
+    b'<requestedExecutionLevel level="asInvoker"/>': "asInvoker",
+    b"<assembly/>": "asInvoker",
+}
+for manifest, expected in cases.items():
+    got = worker.execution_level(FakePE(manifest))
+    assert got == expected, (manifest, got, expected)
+assert worker.execution_level(FakePE(None)) is None
+print("ok")
+`;
+  const checked = spawnSync(join(root, ".venv", "Scripts", "python.exe"), ["-I", "-c", script, root], {
+    encoding: "utf8",
+  });
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.match(checked.stdout, /ok/);
+  const denied = "NotSupportedError · unable to spawn executable at 'C:\\x.exe': 0x000002e4";
+  const explained = spawnFailure(denied, { elevation: "requireAdministrator" });
+  assert.match(explained, /管理员权限（requireAdministrator）/);
+  assert.match(explained, /0x2e4/);
+  assert.match(explained, /启动工作台\.cmd/);
+  assert.match(spawnFailure(denied, { elevation: null }), /管理员权限/);
+  assert.equal(spawnFailure("观测会话已断开。", { elevation: null }), "观测会话已断开。");
+  const command = elevateCommand(51234);
+  assert.match(command, /Start-Process/);
+  assert.match(command, /-Verb RunAs/);
+  assert.ok(command.includes('"' + join(root, "start.mjs") + '" --port 51234 --no-open'));
 });
 
 test("modified EXE is refused without emitting an automatic report", async () => {
@@ -243,6 +317,7 @@ test("localhost checks, direct download, confirmation and saved bytes", async (t
   const initial = await (await post({ op: "state" })).json();
   assert.deepEqual(initial.history, []);
   assert.equal(initial.record, undefined);
+  if (process.platform === "win32") assert.equal(typeof initial.elevated, "boolean");
   assert.equal(flow.current, undefined);
   const { record: c } = await (await post({ op: "demo" })).json();
   assert.equal(c.example, true);
