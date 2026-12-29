@@ -1018,6 +1018,38 @@ button.send {
   padding: 0;
   border-radius: 8px;
 }
+button.pause-answer {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: #b4232c;
+  border-color: #f0c7cb;
+  font-size: 12px;
+  font-weight: 600;
+}
+button.pause-answer:hover:not(:disabled) {
+  background: #fbe7e9;
+}
+button.pause-answer svg {
+  width: 13px;
+  height: 13px;
+}
+.paused-note {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 7px;
+  color: #8a6a2f;
+  font-size: 12px;
+}
+.paused-note svg {
+  width: 13px;
+  height: 13px;
+}
 .note {
   margin-top: 7px;
   font-size: 13px;

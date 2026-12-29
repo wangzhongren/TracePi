@@ -285,6 +285,109 @@ test("Pi automatically maintains one feature and its calls during observation ac
   assert.deepEqual(restored.chat, []);
 });
 
+test("pausing an in-flight chat reply keeps partial output and allows the next turn", async (t) => {
+  const bodies = [];
+  const gateway = createServer(async (req, res) => {
+    let raw = "";
+    for await (const b of req) raw += b;
+    const body = JSON.parse(raw);
+    bodies.push(body);
+    const last = JSON.stringify(body.messages?.at(-1) ?? "");
+    const hold = last.includes("请暂停");
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    const send = (event) => res.write("event: " + event.type + "\ndata: " + JSON.stringify(event) + "\n\n");
+    send({
+      type: "message_start",
+      message: {
+        id: "msg_pause",
+        type: "message",
+        role: "assistant",
+        model: body.model,
+        content: [],
+        stop_reason: null,
+        usage: { input_tokens: 1, output_tokens: 0 },
+      },
+    });
+    send({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } });
+    send({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "暂停前思考" } });
+    send({ type: "content_block_stop", index: 0 });
+    send({ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } });
+    send({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "已生成的部分" } });
+    if (hold) return; // 保持连接直到客户端中止本次模型请求
+    send({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "，随后完成" } });
+    send({ type: "content_block_stop", index: 1 });
+    send({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 3 } });
+    send({ type: "message_stop" });
+    res.end();
+  });
+  await new Promise((ok) => gateway.listen(0, "127.0.0.1", ok));
+  t.after(() => {
+    gateway.closeAllConnections?.();
+    gateway.close();
+  });
+  const baseUrl = "http://127.0.0.1:" + gateway.address().port + "/v1";
+  const folder = join(dir, "pause");
+  const instance = await start({ dir: folder });
+  const { origin, pi, server } = instance;
+  t.after(() => {
+    server.close();
+    pi.session.dispose();
+  });
+  const html = await (await fetch(origin)).text();
+  const token = html.match(/name="local" content="([^"]+)"/)[1];
+  const headers = { "Content-Type": "application/json", Origin: origin, "X-TracePi": token };
+  const post = async (op, fields = {}) => {
+    const r = await fetch(origin + "/api", { method: "POST", headers, body: JSON.stringify({ op, ...fields }) });
+    const result = await r.json();
+    assert.ok(r.ok, result.error);
+    return result;
+  };
+  const { record } = await post("demo");
+  const saved = await post("settings", { config: { kind: "anthropic", key: fake, name: "pause-model", baseUrl } });
+  assert.deepEqual(await post("ask-stop"), { stopped: false });
+  const r = await fetch(origin + "/api", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ op: "ask", stream: true, id: record.id, model: saved.active, question: "请暂停这段分析" }),
+  });
+  assert.equal(r.status, 200);
+  const reader = r.body.getReader();
+  const decoder = new TextDecoder();
+  const events = [];
+  let buffer = "";
+  let stopPromise = null;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let i;
+    while ((i = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, i).trim();
+      buffer = buffer.slice(i + 1);
+      if (!line) continue;
+      const event = JSON.parse(line);
+      events.push(event);
+      if (event.type === "text" && !stopPromise) stopPromise = post("ask-stop");
+    }
+  }
+  assert.deepEqual(await stopPromise, { stopped: true });
+  assert.equal(events.at(-1).type, "result");
+  const paused = events.at(-1).result;
+  assert.equal(paused.answer, "已生成的部分");
+  assert.equal(paused.chat.at(-1).a, "已生成的部分");
+  assert.equal(paused.chat.at(-1).thinking, "暂停前思考");
+  assert.equal(paused.chat.at(-1).paused, true);
+  assert.notEqual(paused.chat.at(-1).error, true);
+  const restored = await post("state", { id: record.id });
+  assert.equal(restored.record.chat.at(-1).paused, true);
+  assert.equal(restored.record.chat.at(-1).a, "已生成的部分");
+  // 暂停后会话仍可继续下一轮，且不会再次被当成暂停。
+  const next = await post("ask", { id: record.id, model: saved.active, question: "再核对一次" });
+  assert.equal(next.answer, "已生成的部分，随后完成");
+  assert.equal(next.chat.at(-1).paused, undefined);
+  assert.equal(bodies.length, 2);
+});
+
 test("chat asks stream tokens incrementally and remove the output token cap", async (t) => {
   const bodies = [];
   const gateway = createServer(async (req, res) => {

@@ -232,7 +232,7 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
     },
     // mode: "chat" (default) keeps Pi's native session context and recording instructions;
     // "rule" / "tests" / "assess" / "package" are one-off task-directed data requests without history.
-    async ask(c, question, model, mode = "chat", onEvent, meta, images, assistant = "analysis") {
+    async ask(c, question, model, mode = "chat", onEvent, meta, images, assistant = "analysis", control = null) {
       suggestion = undefined;
       const kind = assistant === "inject" ? "inject" : "analysis";
       let custom = null;
@@ -266,6 +266,13 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
         const compaction = settingsManager.settings.compaction;
         if (compaction) compaction.modelOverrides = customCompactionOverrides();
         selected = c;
+        if (control?.stopped) {
+          if (meta) {
+            meta.thinking = "";
+            meta.stopped = true;
+          }
+          return custom ? custom.redact("") : "";
+        }
         // 流式事件：把模型输出的增量实时交给调用方；看门狗在每次事件时重置，长回答不会因总时长被中断。
         // 思考内容即使不流式也要收集到 meta.thinking，随对话保存供页面折叠查看。
         let thinkingText = "";
@@ -302,6 +309,14 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
             Array.isArray(images) && images.length ? { images } : undefined,
           );
           const last = session.messages.at(-1);
+          if (control?.stopped && last?.stopReason === "aborted") {
+            const partial = session.getLastAssistantText() || "";
+            if (meta) {
+              meta.thinking = thinkingText;
+              meta.stopped = true;
+            }
+            return custom ? custom.redact(partial) : partial;
+          }
           if (last?.role !== "assistant" || last.stopReason === "error" || last.stopReason === "aborted")
             throw Error("模型请求失败或超时，请检查 Pi 的模型连接。");
           const answer = session.getLastAssistantText();
@@ -309,6 +324,14 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
           if (meta) meta.thinking = thinkingText;
           return custom ? custom.redact(answer) : answer;
         } catch {
+          if (control?.stopped) {
+            const partial = session.getLastAssistantText() || "";
+            if (meta) {
+              meta.thinking = thinkingText;
+              meta.stopped = true;
+            }
+            return custom ? custom.redact(partial) : partial;
+          }
           throw Error(custom?.failure() ?? "模型请求失败或超时，请检查 Pi 的模型连接。");
         } finally {
           unsubscribe();
@@ -429,8 +452,17 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
     panelActionBusy = false;
   // All model requests share one Pi session: run them strictly one at a time.
   let modelChain = Promise.resolve();
+  let activeAsk = null;
   const askModel = (c, question, model, mode = "chat", onEvent, meta, images, assistant = "analysis") => {
-    const run = modelChain.then(() => pi.ask(c, question, model, mode, onEvent, meta, images, assistant));
+    const control = mode === "chat" ? { stopped: false } : null;
+    const run = modelChain.then(async () => {
+      if (control) activeAsk = control;
+      try {
+        return await pi.ask(c, question, model, mode, onEvent, meta, images, assistant, control);
+      } finally {
+        if (activeAsk === control) activeAsk = null;
+      }
+    });
     modelChain = run.then(
       () => undefined,
       () => undefined,
@@ -831,6 +863,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
         : undefined;
       reply = {
         a: answer,
+        ...(meta.stopped ? { paused: true } : {}),
         ...(meta.thinking?.trim() ? { thinking: meta.thinking } : {}),
         ...(savedImages?.length ? { images: savedImages } : {}),
       };
@@ -861,12 +894,15 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
             ? images.map((im) => flow.saveImage(c.id, im.data, im.mimeType, im.name))
             : undefined;
           const answerRecord = flow.read(a.id);
-          const turn = recordTurn(answerRecord, q, answer, !!model, Date.now(), answerRecord.dynamic);
+          const turn = meta.stopped
+            ? { answer }
+            : recordTurn(answerRecord, q, answer, !!model, Date.now(), answerRecord.dynamic);
           patch = turn.patch;
           reply = {
             a: turn.answer,
+            ...(meta.stopped ? { paused: true } : {}),
             recording: turn.recording,
-            action: model ? nextStep(c, pi.suggestion) : undefined,
+            action: model && !meta.stopped ? nextStep(c, pi.suggestion) : undefined,
             ...(meta.thinking?.trim() ? { thinking: meta.thinking } : {}),
             ...(savedImages?.length ? { images: savedImages } : {}),
           };
@@ -884,7 +920,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
     const latest = flow.read(a.id);
     const record = flow.saveChat({ ...latest, ...patch }, [...(latest.chat ?? []), item]);
     const watch = watchSummary(record);
-    if (assistant !== "inject") void maybeAutoReview();
+    if (assistant !== "inject" && !reply.paused) void maybeAutoReview();
     return {
       ...patch,
       record,
@@ -939,6 +975,16 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
         mode: launched?.opened === true ? launched.mode || "electron" : "browser",
         ...(launched?.reason ? { reason: String(launched.reason) } : {}),
       };
+    }
+    // 暂停当前模型回复并保留已生成内容：不占用工作台忙碌锁，中止正在进行的 Pi 会话请求。
+    if (a.op === "ask-stop") {
+      const control = activeAsk;
+      if (!control) return { stopped: false };
+      control.stopped = true;
+      try {
+        await pi.session.abort();
+      } catch {}
+      return { stopped: true };
     }
     if (busy) throw Error("工作台正忙，请稍后再试。");
     busy = true;

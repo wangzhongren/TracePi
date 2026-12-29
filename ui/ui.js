@@ -41,6 +41,7 @@ const glyphs = {
   binary: "M5 2h9l5 5v15H5q-1 0-1-1V3q0-1 1-1M14 2v6h5M8 12h2v5H8zM14 12h1v5m-1 0h2",
   copy: "M10 8h9q2 0 2 2v9q0 2-2 2h-9q-2 0-2-2v-9q0-2 2-2ZM15 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h1",
   play: "M6 4.7q0-1.9 1.7-.9l12 7.3q1.5.9 0 1.8l-12 7.3q-1.7 1-1.7-.9Z",
+  pause: "M8 5v14M16 5v14",
   layers: "m2 7 10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5",
   spark:
     "M10 3c-1.4 6.1-2.4 7-8 9 5.6 1.6 6.6 2.6 8 9 1.5-6.4 2.4-7.4 8-9-5.6-2-6.5-2.9-8-9ZM19 2v6m-3-3h6M19 16v5m-2.5-2.5h5",
@@ -414,6 +415,30 @@ function render() {
   renderAttachments();
   $("textarea").value = assistantDrafts[assistantView] || "";
   syncStream();
+  syncAnswerControls();
+}
+function syncAnswerControls() {
+  const send = $(".send");
+  if (send) send.hidden = answering;
+  const pause = $(".pause-answer");
+  if (!pause) return;
+  pause.hidden = !answering;
+  pause.disabled = stoppingAnswer;
+  const label = pause.querySelector("span");
+  if (label) label.textContent = stoppingAnswer ? "正在暂停…" : "暂停";
+}
+async function stopAnswer() {
+  if (!answering || stoppingAnswer) return;
+  stoppingAnswer = true;
+  syncAnswerControls();
+  try {
+    await api("ask-stop");
+  } catch (e) {
+    toast(e.message || "暂停回复失败");
+  } finally {
+    stoppingAnswer = false;
+    syncAnswerControls();
+  }
 }
 function saveDraft() {
   const editor = $("textarea");
@@ -1177,7 +1202,7 @@ function assistant() {
     <div class="compose">
     ${c ? suggestions : ""}
     <form><div id="attachments" class="attachments" hidden></div><textarea maxlength="4000" data-case="${esc(c?.id)}" rows="2" aria-label="向${assistantLabels[assistantView]}提问" placeholder="${isInject ? (c ? "让注入助手编写/注入 Frida 脚本、注册控制面板，或修复 MinHook 打包编译错误…（可粘贴或添加图片）" : "请先选择程序，再让注入助手编写或打包脚本…") : pendingReport() ? (live() ? "描述操作或已脱敏日志，也可说「我要分析导出功能」开始观察…" : "描述刚才的操作、结果或已脱敏日志…") : c ? "输入问题，或说「查看报告」…（可粘贴或添加图片）" : "可以先写下问题，选择程序后再发送…"}"></textarea>
-    <div class="row"><button class="muted" type="button" data-act="settings">${esc(model ? modelName() : isInject ? "连接模型（注入助手需要）" : "本地问答 · 连接模型")}</button>${fridaSwitch()}${thinkingSelect()}<span class="spacer"></span><button class="icon attach" type="button" data-act="attach" title="添加图片（也可直接粘贴截图）" aria-label="添加图片">${icon("image")}</button><input id="image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden><button class="primary send" type="submit" title="${c ? "发送" : "请先选择程序"}" aria-label="发送" ${c ? "" : "disabled"}>${icon("up")}</button></div></form>
+    <div class="row"><button class="muted" type="button" data-act="settings">${esc(model ? modelName() : isInject ? "连接模型（注入助手需要）" : "本地问答 · 连接模型")}</button>${fridaSwitch()}${thinkingSelect()}<span class="spacer"></span><button class="icon attach" type="button" data-act="attach" title="添加图片（也可直接粘贴截图）" aria-label="添加图片">${icon("image")}</button><input id="image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden><button class="outline pause-answer" type="button" data-act="stop-answer" title="暂停当前回复并保留已生成内容" aria-label="暂停回复" hidden>${icon("pause")}<span>暂停</span></button><button class="primary send" type="submit" title="${c ? "发送" : "请先选择程序"}" aria-label="发送" ${c ? "" : "disabled"}>${icon("up")}</button></div></form>
     </div>
   </section>`;
 }
@@ -1211,7 +1236,7 @@ function showChat() {
     .map((turn, index) => ({ turn, index }))
     .filter(({ turn }) => (inject ? turn.assistant === "inject" : turn.assistant !== "inject"));
   $("#chat").innerHTML = visible
-    .map(({ turn: { q, a, thinking, images, action, source, time, pending, error, recording }, index }) => {
+    .map(({ turn: { q, a, thinking, images, action, source, time, pending, error, paused, recording }, index }) => {
       const pics = images?.length
         ? `<div class="own-pics">${images.map((im) => `<img src="${esc(imageSrc(im))}" alt="${esc(im.name || "图片")}" loading="lazy">`).join("")}</div>`
         : "";
@@ -1229,9 +1254,11 @@ function showChat() {
       const think = thinking
         ? `<details class="think"><summary>${icon("right")}<span class="think-label">深度思考 · ${thinking.length} 字</span></summary><div class="think-text md">${renderMarkdown(thinking)}</div></details>`
         : "";
-      const shown = pending && !a ? "正在分析…" : a;
+      const shown = pending && !a ? "正在分析…" : a || (paused ? "已暂停生成。" : "");
       const content = error || (pending && !a) ? esc(shown) : renderMarkdown(shown);
-      return `${user}<div class="turn ${error ? "error" : ""}"><div class="speaker">${icon("spark")}${meta}</div>${think}<div class="msg ${error ? "" : "md"} ${pending ? "typing" : ""}">${content}</div>${recordingSummary(recording)}${button}${error ? `<button class="chat-cta" data-act="retry" data-index="${index}">重试</button>` : ""}</div>`;
+      const pausedNote =
+        paused && a ? `<div class="paused-note">${icon("pause")}已暂停生成，以上为已保留的部分内容</div>` : "";
+      return `${user}<div class="turn ${error ? "error" : ""} ${paused ? "paused" : ""}"><div class="speaker">${icon("spark")}${meta}</div>${think}<div class="msg ${error ? "" : "md"} ${pending ? "typing" : ""}">${content}</div>${pausedNote}${recordingSummary(recording)}${button}${error ? `<button class="chat-cta" data-act="retry" data-index="${index}">重试</button>` : ""}</div>`;
     })
     .join("");
   $(".assistant").classList.toggle("has-chat", visible.length > 0);
@@ -1370,6 +1397,7 @@ modal.addEventListener("cancel", (e) => {
 });
 let polling = false;
 let answering = false;
+let stoppingAnswer = false;
 const watchSignature = (w) =>
   JSON.stringify(w, (k, v) => (k === "lastSampleAt" || k === "currentSample" || k === "validSamples" ? undefined : v));
 function updateWatchCounters() {
@@ -1562,8 +1590,9 @@ async function ask(q, images = []) {
   attachments = [];
   renderAttachments();
   $("textarea").value = "";
-  $(".send").disabled = true;
   answering = true;
+  stoppingAnswer = false;
+  syncAnswerControls();
   document.body.classList.add("busy");
   busy = true;
   showChat();
@@ -1670,9 +1699,10 @@ async function ask(q, images = []) {
   } finally {
     if (frame) cancelAnimationFrame(frame);
     answering = false;
+    stoppingAnswer = false;
     busy = false;
     document.body.classList.remove("busy");
-    $(".send").disabled = false;
+    syncAnswerControls();
     showChat();
     $("textarea").focus({ preventScroll: true });
   }
@@ -1788,6 +1818,10 @@ document.addEventListener("click", async (e) => {
   }
   if (a === "sidebar") {
     document.body.classList.toggle("hide");
+    return;
+  }
+  if (a === "stop-answer") {
+    void stopAnswer();
     return;
   }
   if (a === "focus") {
@@ -2183,7 +2217,7 @@ document.addEventListener("click", async (e) => {
   <p><strong>6　两个助手页签与 MinHook 打包</strong><br>页面上方是「分析助手」与「注入助手」两个助手页签，各自保存独立的对话历史：分析助手负责静态研究、Frida 调试验证、功能观察和报告；注入助手负责编写/注入 Frida 脚本、注册控制面板，以及处理 MinHook 打包会话。在右侧「Frida 注入」视图勾选一个或多个双向控制面板脚本（已注册带触发按钮的控制面板；普通脚本不可勾选）并点击「开启打包会话」，注入助手会把选中的控制面板脚本转换为 MinHook 原生钩子与动作源码 hooks.gen.cpp，并编译为 <code>TracePiHooks.dll</code>（需要项目 .venv 中的 ziglang；仅支持 x64 / x86 样本）。外部可通过 WebSocket 的 action 命令触发原控制面板按钮对应的动作，并通过事件接收原日志数据。DLL 内置 WebSocket 服务（默认端口 17654，仅监听 127.0.0.1），加载到目标进程后自动启动，外部客户端可发送 JSON 命令（list/enable/disable/action/events/ping）管理或触发钩子，钩子数据会以 event 消息推送，并支持 events 命令补读最多 512 条环形缓存。打包失败时可点「重新编译」，或点「让注入助手修复」切换到注入助手让它读取源码与编译日志排查。</p>
   <p><strong>4　持续功能观察</strong><br>Frida 观测中，在聊天里说出想研究的功能，例如“我要分析导出 PDF 功能”。工作台立即取新快照作为基线，之后后台持续采样并把相邻快照的模块差异写入功能观察表（时间相关，待验证，不等于函数调用）。说“重点看打印相关的变化”可生成新版筛选规则，“再测一次导出 PDF”归档新一轮，“现在分析打印功能”切换目标，“这项操作完成了”结束当前时段并保留 Frida 会话。周期约 2 秒，与页面是否打开无关。</p>
   <p><strong>5　测试与 DLL、测试页面</strong><br>在右侧面板生成观测报告后，从同一份记录生成测试用例（AI 提案或本地默认），结果分为通过、有差异、证据不足；还可把固定的比较规则编译为托管类库 TracePiChecks.dll 与独立测试程序并打开只读独立测试页，支持模块搜索与“仅看变化”筛选。重新观测并停止后，测试结果会按最新记录自动更新。</p>
-  <p><strong>逆向报告</strong><br>停止观测后保存到项目 cases 目录，可预览或导出 Markdown，报告会附上功能观察、注入采集与测试结果。</p><p>在中间连续提问；顶部按钮切换右侧面板的三个视图：「静态分析」（区段、导入表、文件信息、导出表、资源与同目录文件、静态研究说明）、「Frida 注入」（动态观测、注入日志与控制面板）、「记录与报告」（功能文档与调用记录、测试和报告）。对话回复与思考过程用 Markdown 渲染，思考内容默认折叠可展开；输入框可点击图片按钮或粘贴截图（每条最多 4 张），图片随问题发送给支持图片输入的模型，并保存在任务目录供以后查看。试试“先静态研究入口函数”“搜索字符串并找到引用函数”“查看依赖摘要”“继续验证”“下载报告”；在注入助手页签可让它编写 Frida 脚本、注册控制面板或修复打包错误。模型设置支持 OpenAI 和 Anthropic 接口，分析助手未连接时使用本地规则，注入助手需要连接模型。</p>`,
+  <p><strong>逆向报告</strong><br>停止观测后保存到项目 cases 目录，可预览或导出 Markdown，报告会附上功能观察、注入采集与测试结果。</p><p>在中间连续提问；顶部按钮切换右侧面板的三个视图：「静态分析」（区段、导入表、文件信息、导出表、资源与同目录文件、静态研究说明）、「Frida 注入」（动态观测、注入日志与控制面板）、「记录与报告」（功能文档与调用记录、测试和报告）。回复过程中输入框右侧会显示「暂停」按钮，点击后中止当前模型请求并保留已生成的内容。对话回复与思考过程用 Markdown 渲染，思考内容默认折叠可展开；输入框可点击图片按钮或粘贴截图（每条最多 4 张），图片随问题发送给支持图片输入的模型，并保存在任务目录供以后查看。试试“先静态研究入口函数”“搜索字符串并找到引用函数”“查看依赖摘要”“继续验证”“下载报告”；在注入助手页签可让它编写 Frida 脚本、注册控制面板或修复打包错误。模型设置支持 OpenAI 和 Anthropic 接口，分析助手未连接时使用本地规则，注入助手需要连接模型。</p>`,
     );
 });
 try {
