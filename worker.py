@@ -10,6 +10,16 @@ import time
 sys.stdout.reconfigure(encoding="utf-8")
 
 
+RESOURCE_TYPES = {1: "CURSOR", 2: "BITMAP", 3: "ICON", 4: "MENU", 5: "DIALOG", 6: "STRING", 7: "FONTDIR",
+                  8: "FONT", 9: "ACCELERATOR", 10: "RCDATA", 11: "MESSAGETABLE", 12: "GROUP_CURSOR",
+                  14: "GROUP_ICON", 16: "VERSION", 17: "DLGINCLUDE", 19: "PLUGPLAY", 20: "VXD",
+                  21: "ANICURSOR", 22: "ANIICON", 23: "HTML", 24: "MANIFEST"}
+ARCHES = {0x14c: "x86", 0x8664: "x64", 0xaa64: "arm64"}
+PE_SUFFIXES = (".exe", ".dll", ".ocx", ".cpl", ".scr", ".sys")
+MAX_RESOURCES = 300
+MAX_FILES = 200
+
+
 def pick():
     import tkinter as tk
     from tkinter import filedialog
@@ -18,7 +28,7 @@ def pick():
     root.attributes("-topmost", True)
     try:
         return filedialog.askopenfilename(parent=root, title="选择本地 Windows 程序",
-                                          filetypes=[("Windows 程序", "*.exe")])
+                                          filetypes=[("Windows 程序", "*.exe;*.dll")])
     finally:
         root.destroy()
 
@@ -26,10 +36,10 @@ def pick():
 def read_target(filename):
     path = Path(filename)
     if not path.is_absolute() or len(path.drive) != 2 or ":" in str(path)[2:]:
-        raise ValueError("请选择本机磁盘上的 EXE 文件。")
+        raise ValueError("请选择本机磁盘上的 EXE 或 DLL 文件。")
     path = path.resolve(strict=True)
-    if len(path.drive) != 2 or not path.is_file() or path.suffix.lower() != ".exe":
-        raise ValueError("第一版支持本地 Windows EXE 文件。")
+    if len(path.drive) != 2 or not path.is_file() or path.suffix.lower() not in (".exe", ".dll"):
+        raise ValueError("仅支持本地 Windows EXE 或 DLL 文件。")
     with path.open("rb") as f:
         size = os.fstat(f.fileno()).st_size
         sha = hashlib.file_digest(f, "sha256").hexdigest()
@@ -40,30 +50,144 @@ def label(value):
     return (value or b"").split(b"\0")[0][:100].decode("ascii", "replace")
 
 
+def manifest_level(manifest):
+    import re
+    if manifest is None:
+        return None
+    if b"requestedExecutionLevel" not in manifest:
+        return "asInvoker"
+    match = re.search(rb"""requestedExecutionLevel[^>]*\blevel\s*=\s*["']([^"']+)["']""",
+                      manifest, re.IGNORECASE)
+    level = match.group(1).decode("ascii", "replace") if match else "asInvoker"
+    return level if level in ("asInvoker", "highestAvailable", "requireAdministrator") else "asInvoker"
+
+
+def resource_label(entry, is_type):
+    struct = getattr(entry, "struct", None)
+    if struct is not None and getattr(struct, "Name", 0) & 0x80000000:
+        try:
+            return str(entry.name)
+        except Exception:
+            return "#" + str(getattr(struct, "Name", 0) & 0x7FFFFFFF)
+    ident = getattr(struct, "Id", None) if struct is not None else getattr(entry, "id", None)
+    if is_type:
+        return RESOURCE_TYPES.get(ident, "#" + str(ident))
+    return str(ident)
+
+
+def pe_hint(pe, rva, size):
+    """资源数据以 MZ/PE 头开头时返回内嵌 PE 的架构和格式。"""
+    if size < 64:
+        return None
+    try:
+        head = pe.get_data(rva, 64)
+        if len(head) < 64 or head[:2] != b"MZ":
+            return None
+        offset = int.from_bytes(head[0x3C:0x40], "little")
+        if offset < 64 or offset + 26 > size:
+            return None
+        sig = pe.get_data(rva + offset, 26)
+        if len(sig) < 26 or sig[:4] != b"PE\0\0":
+            return None
+        machine = int.from_bytes(sig[4:6], "little")
+        magic = int.from_bytes(sig[24:26], "little")
+        return dict(arch=ARCHES.get(machine, hex(machine)), format="PE32+" if magic == 0x20b else "PE32")
+    except Exception:
+        return None
+
+
+def scan_resources(pe):
+    """列出资源目录（类型/名称/语言/大小/是否内嵌 PE），并取出 RT_MANIFEST 内容。"""
+    resources, manifest, total = [], None, 0
+    root = getattr(pe, "DIRECTORY_ENTRY_RESOURCE", None)
+    for kind in getattr(root, "entries", []):
+        type_label = resource_label(kind, True)
+        for name in getattr(getattr(kind, "directory", None), "entries", []):
+            name_label = resource_label(name, False)
+            for lang in getattr(getattr(name, "directory", None), "entries", []):
+                data = getattr(lang, "data", None)
+                if data is None:
+                    continue
+                total += 1
+                if len(resources) >= MAX_RESOURCES:
+                    continue
+                entry = dict(type=type_label, name=name_label,
+                             lang=getattr(getattr(lang, "struct", None), "Id", 0) or 0, size=data.struct.Size)
+                hint = pe_hint(pe, data.struct.OffsetToData, data.struct.Size)
+                if hint:
+                    entry["pe"] = hint
+                if type_label == "MANIFEST" and manifest is None:
+                    try:
+                        manifest = pe.get_data(data.struct.OffsetToData, min(data.struct.Size, 65536))
+                    except Exception:
+                        pass
+                resources.append(entry)
+    return resources, total, manifest
+
+
 def execution_level(pe):
     """读取 RT_MANIFEST 的 requestedExecutionLevel：requireAdministrator / highestAvailable / asInvoker；无清单返回 None。"""
     import pefile
-    import re
     try:
         pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
-        root = getattr(pe, "DIRECTORY_ENTRY_RESOURCE", None)
-        for kind in getattr(root, "entries", []):
-            if kind.struct.Name & 0x80000000 or kind.struct.Id != 24:
-                continue
-            for name in kind.directory.entries:
-                for lang in name.directory.entries:
-                    manifest = pe.get_data(lang.data.struct.OffsetToData,
-                                           min(lang.data.struct.Size, 65536))
-                    if b"requestedExecutionLevel" not in manifest:
-                        return "asInvoker"
-                    match = re.search(rb"""requestedExecutionLevel[^>]*\blevel\s*=\s*["']([^"']+)["']""",
-                                      manifest, re.IGNORECASE)
-                    level = match.group(1).decode("ascii", "replace") if match else "asInvoker"
-                    return level if level in ("asInvoker", "highestAvailable", "requireAdministrator") else "asInvoker"
-            return None
+        _resources, _total, manifest = scan_resources(pe)
+        return manifest_level(manifest)
     except Exception:
         return None
-    return None
+
+
+def export_info(pe):
+    exports, total = [], 0
+    try:
+        symbols = getattr(getattr(pe, "DIRECTORY_ENTRY_EXPORT", None), "symbols", []) or []
+        total = len(symbols)
+        for sym in symbols[:200]:
+            entry = dict(name=label(sym.name) if sym.name else "#" + str(sym.ordinal), ordinal=sym.ordinal)
+            forwarder = label(sym.forwarder) if getattr(sym, "forwarder", None) else ""
+            if forwarder:
+                entry["forwarder"] = forwarder
+            exports.append(entry)
+    except Exception:
+        pass
+    return exports, total
+
+
+def scan_siblings(path):
+    """列出样本同目录的文件；PE 文件附带架构、类型和导出数量，供与导入表/运行时模块对照。"""
+    files, total = [], 0
+    try:
+        items = sorted(path.parent.iterdir(), key=lambda item: item.name.lower())
+    except OSError:
+        return files, total
+    for item in items:
+        try:
+            if item.name.lower() == path.name.lower() or not item.is_file():
+                continue
+            size = item.stat().st_size
+        except OSError:
+            continue
+        total += 1
+        if len(files) >= MAX_FILES:
+            continue
+        info = dict(name=item.name, kind="file", size=size)
+        if item.suffix.lower() in PE_SUFFIXES:
+            try:
+                import pefile
+                with pefile.PE(str(item), fast_load=True) as other:
+                    info["arch"] = ARCHES.get(other.FILE_HEADER.Machine)
+                    info["format"] = "PE32+" if other.OPTIONAL_HEADER.Magic == 0x20b else "PE32"
+                    info["kind"] = "dll" if other.is_dll() else "exe"
+                    try:
+                        other.parse_data_directories(
+                            directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"]])
+                        exports = getattr(other, "DIRECTORY_ENTRY_EXPORT", None)
+                        info["exports"] = len(exports.symbols) if exports is not None else 0
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        files.append(info)
+    return files, total
 
 
 def inspect(path, sha, size):
@@ -72,9 +196,10 @@ def inspect(path, sha, size):
         h, opt = pe.FILE_HEADER, pe.OPTIONAL_HEADER
         if not 0 < h.NumberOfSections <= 96 or len(pe.sections) != h.NumberOfSections:
             raise ValueError("PE 区段表异常。")
-        if (pe.is_dll() or not h.Characteristics & 2 or opt.Subsystem not in (2, 3)
-                or h.Machine not in (0x14c, 0x8664, 0xaa64)):
-            raise ValueError("仅支持 x86、x64 或 ARM64 的 Windows 桌面及控制台 EXE。")
+        is_dll = bool(h.Characteristics & 0x2000)
+        if ((not is_dll and not h.Characteristics & 2) or opt.Subsystem not in (2, 3)
+                or h.Machine not in ARCHES):
+            raise ValueError("仅支持 x86、x64 或 ARM64 的 Windows 桌面及控制台 EXE 或 DLL。")
         sections = []
         for s in pe.sections:
             flags = "".join(c if s.Characteristics & bit else "-" for c, bit in
@@ -82,20 +207,36 @@ def inspect(path, sha, size):
             sections.append(dict(name=label(s.Name), rva=s.VirtualAddress,
                                  size=s.SizeOfRawData, virtual=s.Misc_VirtualSize,
                                  entropy=round(s.get_entropy(), 2), flags=flags))
-        pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+        pe.parse_data_directories(directories=[
+            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
+            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"],
+            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"],
+        ])
         imports = []
         entries = getattr(pe, "DIRECTORY_ENTRY_IMPORT", [])
         for dll in entries[:128]:
             names = [label(i.name) if i.name else "#" + str(i.ordinal) for i in dll.imports[:200]]
             imports.append(dict(name=label(dll.dll), count=len(dll.imports), symbols=names))
+        exports, export_total = export_info(pe)
+        try:
+            resources, resource_total, manifest = scan_resources(pe)
+        except Exception:
+            resources, resource_total, manifest = [], 0, None
+        overlay_start = pe.get_overlay_data_start_offset()
+        overlay = max(0, size - overlay_start) if overlay_start else 0
+        files, file_total = scan_siblings(path)
         return dict(name=path.name, path=str(path), sha=sha, bytes=size,
-                    arch={0x14c: "x86", 0x8664: "x64", 0xaa64: "arm64"}[h.Machine],
+                    kind="dll" if is_dll else "exe",
+                    arch=ARCHES[h.Machine],
                     format="PE32+" if opt.Magic == 0x20b else "PE32",
                     subsystem="Windows GUI" if opt.Subsystem == 2 else "Windows Console",
-                    elevation=execution_level(pe),
+                    elevation=manifest_level(manifest),
                     entry=opt.AddressOfEntryPoint, image=opt.SizeOfImage,
                     sections=sections, imports=imports, importTotal=len(entries),
                     importCount=sum(len(d.imports) for d in entries),
+                    exports=exports, exportTotal=export_total,
+                    resources=resources, resourceTotal=resource_total,
+                    overlay=overlay, files=files, fileTotal=file_total,
                     pefile=pefile.__version__)
 
 
@@ -103,15 +244,19 @@ def inspect(path, sha, size):
 SNAPSHOT = """
 rpc.exports = {
     snapshot() {
-        return { arch: Process.arch, main: Process.mainModule.name,
-                 image: Process.mainModule.size, platform: Process.platform,
-                 modules: Process.enumerateModules().map(m => m.name).slice(0, 512) };
+        const mods = Process.enumerateModules();
+        const main = Process.mainModule || mods[0];
+        return { arch: Process.arch, main: main.name, image: main.size, platform: Process.platform,
+                 modules: mods.map(m => m.name).slice(0, 512),
+                 paths: mods.map(m => m.path || "").slice(0, 512) };
     }
 };
 """
 
+GONE = "目标进程已退出，无法继续观测。"
 
-def observe(path, sha, expected):
+
+def observe(path, sha, expected, attach_pid=None, base_count=1):
     if sha != expected:
         raise ValueError("样本已更改，请重新进行静态分析。")
     import frida
@@ -123,7 +268,8 @@ def observe(path, sha, expected):
     import _winapi
     device = frida.get_local_device()
     start = time.monotonic()
-    pid = device.spawn(str(path), argv=[str(path)], cwd=str(path.parent), envp=env, stdio="pipe")
+    if attach_pid is None:
+        pid = device.spawn(str(path), argv=[str(path)], cwd=str(path.parent), envp=env, stdio="pipe")
 
     MAX_SCRIPTS = 4
     MAX_EVENTS = 400
@@ -226,14 +372,25 @@ def observe(path, sha, expected):
 
     # Hold a Windows handle so timeout cleanup can never target a recycled PID.
     process_terminate = 0x0001
-    try:
-        process = _winapi.OpenProcess(_winapi.SYNCHRONIZE | process_terminate, False, pid)
-    except OSError:
+    if attach_pid is not None:
+        # 重新连接到仍在运行的目标进程：只附着，不启动、不结束（除非用户选择 stop-close）。
+        pid = attach_pid
         try:
-            device.kill(pid)
-        except frida.ProcessNotFoundError:
-            pass
-        raise
+            process = _winapi.OpenProcess(_winapi.SYNCHRONIZE | process_terminate, False, pid)
+        except OSError:
+            raise RuntimeError(GONE)
+        if _winapi.WaitForSingleObject(process, 0) != _winapi.WAIT_TIMEOUT:
+            _winapi.CloseHandle(process)
+            raise RuntimeError(GONE)
+    else:
+        try:
+            process = _winapi.OpenProcess(_winapi.SYNCHRONIZE | process_terminate, False, pid)
+        except OSError:
+            try:
+                device.kill(pid)
+            except frida.ProcessNotFoundError:
+                pass
+            raise
 
     def stop_child():
         if _winapi.WaitForSingleObject(process, 0) == _winapi.WAIT_TIMEOUT:
@@ -246,23 +403,31 @@ def observe(path, sha, expected):
     # Only guard startup. After resume there is no lifetime limit on the application.
     watchdog = threading.Timer(15, stop_child)
     watchdog.daemon = True
-    resumed = False
+    resumed = attach_pid is not None
     terminate = False
     try:
-        watchdog.start()
-        session = device.attach(pid)
+        if attach_pid is None:
+            watchdog.start()
+        try:
+            session = device.attach(pid)
+        except frida.ProcessNotFoundError:
+            raise RuntimeError(GONE)
         try:
             agent = session.create_script(SNAPSHOT)
             agent.load()
-            first = agent.exports_sync.snapshot()
+            try:
+                first = agent.exports_sync.snapshot()
+            except frida.InvalidOperationError:
+                raise RuntimeError(GONE)
             if first["main"].casefold() != path.name.casefold():
                 raise RuntimeError("主模块名称与静态样本不一致。")
-            watchdog.cancel()
-            watchdog.join()
-            device.resume(pid)
-            resumed = True
+            if attach_pid is None:
+                watchdog.cancel()
+                watchdog.join()
+                device.resume(pid)
+                resumed = True
             last = None
-            count = 1
+            count = base_count
             command = "sample"
             while True:
                 alive = _winapi.WaitForSingleObject(process, 0) == _winapi.WAIT_TIMEOUT
@@ -281,6 +446,9 @@ def observe(path, sha, expected):
                     except frida.InvalidOperationError:
                         status = ("exited" if _winapi.WaitForSingleObject(process, 50)
                                   == _winapi.WAIT_OBJECT_0 else "disconnected")
+                    except Exception:
+                        # 单次快照失败不结束观测，保留上一次有效快照，下个采样周期重试。
+                        pass
                 if command in ("stop", "stop-close") and alive:
                     terminate = command == "stop-close"
                     status = "terminated" if terminate else "detached"
@@ -343,6 +511,8 @@ def main():
         return inspect(path, sha, size)
     if command == "watch":
         return observe(path, sha, sys.argv[3])
+    if command == "attach":
+        return observe(path, sha, sys.argv[3], attach_pid=int(sys.argv[4]), base_count=int(sys.argv[5]))
     raise ValueError("无效操作")
 
 

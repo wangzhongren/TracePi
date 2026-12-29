@@ -50,6 +50,13 @@ test("static analysis reports manifest execution level and explains elevation sp
   const flow = new Workflow(join(temp, "elevation"));
   const c = await flow.analyze(demo);
   assert.equal(c.sample.elevation, null);
+  assert.equal(c.sample.kind, "exe");
+  assert.ok(Array.isArray(c.sample.resources));
+  assert.ok(Array.isArray(c.sample.exports) && c.sample.exports.length === 0);
+  assert.equal(typeof c.sample.overlay, "number");
+  // 同目录伴随文件：列出 demo 目录的其他文件（排除样本自身）
+  assert.ok(c.sample.files.some((f) => f.name === "TraceSample.pdb" && f.kind === "file"));
+  assert.ok(!c.sample.files.some((f) => f.name.toLowerCase() === "tracesample.exe"));
   const script = `
 import sys, types
 sys.path.insert(0, sys.argv[1])
@@ -81,6 +88,41 @@ for manifest, expected in cases.items():
     got = worker.execution_level(FakePE(manifest))
     assert got == expected, (manifest, got, expected)
 assert worker.execution_level(FakePE(None)) is None
+assert worker.manifest_level(None) is None
+
+buf = bytearray(128)
+buf[0:2] = b"MZ"
+buf[0x3c:0x40] = (0x40).to_bytes(4, "little")
+buf[0x40:0x44] = b"PE\\x00\\x00"
+buf[0x44:0x46] = (0x8664).to_bytes(2, "little")
+buf[0x40 + 24:0x40 + 26] = (0x20b).to_bytes(2, "little")
+manifest = b'<requestedExecutionLevel level="requireAdministrator"/>'
+
+class Entry:
+    def __init__(self, ident, name=None, children=None, data=None, rva=0):
+        self.struct = types.SimpleNamespace(Name=(0x80000010 if name else ident), Id=ident)
+        if name:
+            self.name = name
+        if children is not None:
+            self.directory = types.SimpleNamespace(entries=children)
+        if data is not None:
+            self.data = types.SimpleNamespace(struct=types.SimpleNamespace(OffsetToData=rva, Size=len(data)))
+
+class FakeTree:
+    def __init__(self, entries, blob):
+        self.DIRECTORY_ENTRY_RESOURCE = types.SimpleNamespace(entries=entries)
+        self.blob = blob
+    def parse_data_directories(self, directories=None): pass
+    def get_data(self, rva, size): return self.blob[rva:rva + size]
+
+rcd = Entry(10, children=[Entry(1, name="PAYLOAD", children=[Entry(1033, data=buf, rva=0)])])
+man = Entry(24, children=[Entry(1, children=[Entry(1033, data=manifest, rva=128)])])
+res, total, raw_manifest = worker.scan_resources(FakeTree([rcd, man], bytes(buf) + manifest))
+assert total == 2 and len(res) == 2, (res, total)
+assert (res[0]["type"], res[0]["name"], res[0]["lang"], res[0]["size"]) == ("RCDATA", "PAYLOAD", 1033, 128), res[0]
+assert res[0]["pe"] == {"arch": "x64", "format": "PE32+"}, res[0]
+assert res[1]["type"] == "MANIFEST" and "pe" not in res[1], res[1]
+assert worker.manifest_level(raw_manifest) == "requireAdministrator"
 print("ok")
 `;
   const checked = spawnSync(join(root, ".venv", "Scripts", "python.exe"), ["-I", "-c", script, root], {
@@ -99,6 +141,48 @@ print("ok")
   assert.match(command, /Start-Process/);
   assert.match(command, /-Verb RunAs/);
   assert.ok(command.includes('"' + join(root, "start.mjs") + '" --port 51234 --no-open'));
+});
+
+test("companion EXE/DLL files open as new samples and DLL samples stay static-only", async (t) => {
+  const folder = join(temp, "siblings");
+  mkdirSync(folder, { recursive: true });
+  copyFileSync(demo, join(folder, "Entry.exe"));
+  copyFileSync(demo, join(folder, "Other.exe"));
+  const app = await start({ dir: join(temp, "siblings-server"), sampleInterval: 0 });
+  t.after(() => {
+    app.server.close();
+    app.pi.session.dispose();
+  });
+  const html = await (await fetch(app.origin)).text();
+  const token = html.match(/name="local" content="([^"]+)"/)[1];
+  const post = async (body) => {
+    const r = await fetch(app.origin + "/api", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: app.origin, "X-TracePi": token },
+      body: JSON.stringify(body),
+    });
+    return { status: r.status, body: await r.json() };
+  };
+  const entry = await app.flow.analyze(join(folder, "Entry.exe"));
+  const companion = entry.sample.files.find((f) => f.name === "Other.exe");
+  assert.ok(companion && companion.kind === "exe" && companion.arch === "x64" && companion.format === "PE32+");
+  assert.equal(companion.exports, 0);
+  const opened = await post({ op: "sibling", id: entry.id, name: "Other.exe" });
+  assert.equal(opened.status, 200);
+  assert.equal(opened.body.record.sample.name, "Other.exe");
+  assert.equal(opened.body.record.sample.path, join(folder, "Other.exe"));
+  assert.equal(opened.body.record.phase, "static");
+  const denied = await post({ op: "sibling", id: entry.id, name: "..\\Entry.exe" });
+  assert.equal(denied.status, 400);
+  const systemDll = join(process.env.SystemRoot || "C:\\Windows", "System32", "version.dll");
+  if (existsSync(systemDll)) {
+    const dll = await app.flow.analyze(systemDll);
+    assert.equal(dll.sample.kind, "dll");
+    assert.ok(dll.sample.exports.length > 0);
+    assert.ok(dll.sample.exports.some((e) => e.name === "GetFileVersionInfoW"));
+    assert.ok(dll.sample.exportTotal >= dll.sample.exports.length);
+    await assert.rejects(app.flow.observe(dll.id, dll.sample.sha), /DLL 不能直接运行/);
+  }
 });
 
 test("modified EXE is refused without emitting an automatic report", async () => {
@@ -166,6 +250,18 @@ test("real Frida stays active across multiple samples and only manual stop write
   assert.ok(r.dynamic.last);
   assert.ok(compare(r).matched.length > 0);
   assert.equal(compare(r).archMatch, true);
+  // 模块加载路径与来源分类：主模块来自同目录，系统库归类为系统
+  const origins = compare(r).origins;
+  const self = origins.find((o) => o.name.toLowerCase() === "tracesample.exe");
+  assert.equal(self?.origin, "same");
+  assert.equal(self?.path.toLowerCase(), demo.toLowerCase());
+  const ntdll = origins.find((o) => o.name.toLowerCase() === "ntdll.dll");
+  assert.equal(ntdll?.origin, "system");
+  assert.equal(r.dynamic.first.paths?.length, r.dynamic.first.modules.length);
+  assert.match(r.report, /非系统模块的加载路径/);
+  const ev = evidence(r);
+  assert.ok(ev.moduleOrigins?.items.some((i) => i.module.toLowerCase() === "tracesample.exe"));
+  assert.ok(!JSON.stringify(ev).includes(demo.toLowerCase()));
   assert.equal(readFileSync(join(flow.dir, c.id, "report.md"), "utf8"), r.report);
   assert.match(r.report, /\[D2\]/);
   assert.ok(!JSON.stringify(evidence(r)).includes(r.sample.sha));
@@ -179,6 +275,45 @@ test("real Frida stays active across multiple samples and only manual stop write
   assert.equal(r2.phase, "complete");
   assert.match(r2.report, /\[D2\]/);
   assert.equal(r2.dynamic.mode, "spawn");
+});
+
+test("observation reattaches after session loss and service restart until manually stopped", async (t) => {
+  const dir = join(temp, "reattach");
+  const flow = new Workflow(dir);
+  t.after(() => flow.disconnect());
+  const c = await flow.analyze(demo);
+  const started = await flow.observe(c.id, c.sample.sha);
+  assert.equal(started.phase, "observing", started.error);
+  const pid = started.dynamic.pid;
+  // 1) 会话意外丢失（worker 断开）后，下一次采样自动重新连接到同一进程继续观测
+  flow.disconnect();
+  await delay(200);
+  const again = await flow.refresh(c.id);
+  assert.equal(again.phase, "observing", again.chat?.at(-1)?.a);
+  assert.equal(again.dynamic.status, "running");
+  assert.equal(again.dynamic.pid, pid);
+  assert.ok(again.dynamic.samples > started.dynamic.samples);
+  assert.ok(again.dynamic.elapsed >= started.dynamic.elapsed);
+  assert.match(again.chat.at(-1).a, /重新连接到同一进程/);
+  // 2) 模拟服务重启：旧实例断开的存档仍为 observing，新实例自动重新连接
+  const beforeRestart = again.dynamic.samples;
+  flow.disconnect();
+  await delay(200);
+  const restored = new Workflow(dir);
+  t.after(() => restored.disconnect());
+  await restored.recover();
+  assert.equal(restored.current?.id, c.id);
+  assert.equal(restored.current.phase, "observing");
+  assert.equal(restored.current.dynamic.pid, pid);
+  assert.match(restored.current.chat.at(-1).a, /TracePi 重新启动后/);
+  const before = restored.current.dynamic.samples;
+  await delay(200);
+  const more = await restored.refresh(c.id);
+  assert.equal(more.phase, "observing", more.chat?.at(-1)?.a);
+  assert.ok(more.dynamic.samples > before && before > beforeRestart);
+  const done = await restored.finish(c.id, true);
+  assert.equal(done.phase, "complete", done.error);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 });
 
 test("target exit leaves an unfinished session until the user requests a report", async (t) => {

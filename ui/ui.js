@@ -149,10 +149,15 @@ narrow.addEventListener("change", () => {
 });
 const needsAdmin = (x) => x?.elevation === "requireAdministrator" || x?.elevation === "highestAvailable";
 const elevationLabels = { asInvoker: "普通权限", highestAvailable: "以最高可用权限运行", requireAdministrator: "需要管理员权限" };
+const originLabels = { same: "同目录伴随", embedded: "嵌入资源", system: "系统", other: "其他路径", unknown: "—" };
+const dirOf = (p) => {
+  const i = Math.max(p.lastIndexOf("\\"), p.lastIndexOf("/"));
+  return i > 0 ? p.slice(0, i) : p;
+};
 function sampleHeader() {
   if (!c) return "";
   return `<div class="file"><span class="fileico">${icon("binary")}</span>
-    <div class="name"><div class="row"><h1 title="${esc(s.path)}">${esc(s.name)}</h1>${c.example ? '<span class="badge">示例</span>' : ""}${needsAdmin(s) ? '<span class="badge admin" title="程序清单要求提升权限；需以管理员身份运行 TracePi 才能用 Frida 启动">需要管理员权限</span>' : ""}</div>
+    <div class="name"><div class="row"><h1 title="${esc(s.path)}">${esc(s.name)}</h1>${c.example ? '<span class="badge">示例</span>' : ""}${s.kind === "dll" ? '<span class="badge">DLL</span>' : ""}${needsAdmin(s) ? '<span class="badge admin" title="程序清单要求提升权限；需以管理员身份运行 TracePi 才能用 Frida 启动">需要管理员权限</span>' : ""}</div>
     <div class="meta">${esc(s.format)}<i></i>${esc(s.arch)}<i></i>${bytes(s.bytes)}<i></i>${esc(s.subsystem)}</div></div>
     <button class="icon" data-act="hash" aria-label="复制 SHA-256" title="复制 SHA-256 · ${esc(s.sha)}">${icon("copy")}</button></div>`;
 }
@@ -244,7 +249,57 @@ function imports() {
   return `<section class="card"><div class="card-head">${icon("link")}<h2>导入表</h2><span class="count">${s.importTotal}</span><span class="spacer"></span><span class="muted">${s.importCount} 个导入符号</span></div>
   ${s.imports.map((i) => `<details><summary>${icon("right")}<b>${esc(i.name)}</b><span class="spacer"></span><span class="muted">${i.count} 个符号</span></summary><div class="symbols">${i.symbols.map((n) => "<code>" + esc(n) + "</code>").join("")}${i.symbols.length < i.count ? "仅列出前 200 个" : ""}</div></details>`).join("") || '<div class="text">未解析到普通导入项。</div>'}
   ${s.importTotal > 128 ? '<div class="text">仅展示前 128 个库。</div>' : ""}</section>
-  <section class="card"><div class="card-head">${icon("file")}<h2>文件信息</h2></div><div class="text"><p>入口 RVA　${hex(s.entry)}　 ·　 映像大小　${bytes(s.image)}</p>${s.elevation ? `<p>执行级别　${esc(s.elevation)}${elevationLabels[s.elevation] ? `（${esc(elevationLabels[s.elevation])}）` : ""}</p>` : ""}<p>路径　${esc(s.path)}</p><p>SHA-256　<code>${esc(s.sha)}</code></p></div></section>`;
+  <section class="card"><div class="card-head">${icon("file")}<h2>文件信息</h2></div><div class="text"><p>入口 RVA　${hex(s.entry)}　 ·　 映像大小　${bytes(s.image)}</p>${s.kind === "dll" ? "<p>样本类型　DLL（动态链接库，只支持静态分析）</p>" : ""}${s.elevation ? `<p>执行级别　${esc(s.elevation)}${elevationLabels[s.elevation] ? `（${esc(elevationLabels[s.elevation])}）` : ""}</p>` : ""}${s.overlay ? `<p>覆盖层　PE 末尾还有 ${bytes(s.overlay)} 附加数据（未解析）</p>` : ""}<p>路径　${esc(s.path)}</p><p>SHA-256　<code>${esc(s.sha)}</code></p></div></section>`;
+}
+function exportsCard() {
+  const ex = s.exports ?? [];
+  if (!ex.length) return "";
+  const total = s.exportTotal ?? ex.length;
+  return `<section class="card" id="exports-card"><div class="card-head">${icon("link")}<h2>导出表</h2><span class="count">${total}</span><span class="spacer"></span><span class="muted">${ex.length} 个已列出</span></div>
+  <div class="symbols">${ex.map((e) => `<code title="序号 ${e.ordinal}${e.forwarder ? " · 转发到 " + esc(e.forwarder) : ""}">${esc(e.name)}${e.forwarder ? " → " + esc(e.forwarder) : ""}</code>`).join("")}</div>
+  ${total > ex.length ? '<div class="text">仅列出前 200 个符号。</div>' : ""}</section>`;
+}
+function assets() {
+  const res = s.resources ?? [],
+    files = s.files ?? [];
+  if (!res.length && !files.length && !s.overlay) return "";
+  const peCount = res.filter((r) => r.pe).length;
+  const seen = new Set((c.dynamic?.modulesSeen ?? []).map((n) => n.toLowerCase()));
+  const kindText = { dll: "DLL", exe: "EXE", file: "文件" };
+  return `<section class="card" id="assets-card"><div class="card-head">${icon("file")}<h2>资源与同目录文件</h2><span class="count">${res.length + files.length}</span></div>
+  ${s.overlay ? `<div class="text"><p>覆盖层：PE 最后一个区段之后还有 <strong>${bytes(s.overlay)}</strong> 附加数据（未解析）。</p></div>` : ""}
+  ${
+    res.length
+      ? `<div class="text"><p><b>嵌入资源</b> ${s.resourceTotal ?? res.length} 项${peCount ? `，其中 ${peCount} 项以 MZ/PE 头开头，疑似嵌入的 DLL 或 EXE` : ""}。</p></div>
+    <div class="scroll"><table><thead><tr><th>类型</th><th>名称</th><th>语言</th><th>大小</th><th>嵌入 PE</th></tr></thead><tbody>${res
+      .map(
+        (r) =>
+          `<tr><td>${esc(r.type)}</td><td>${esc(r.name)}</td><td>${r.lang || "—"}</td><td title="${r.size} B">${bytes(r.size)}</td><td>${r.pe ? `<span class="badge admin">${esc(r.pe.arch)} ${esc(r.pe.format)}</span>` : "—"}</td></tr>`,
+      )
+      .join("")}</tbody></table></div>${(s.resourceTotal ?? res.length) > res.length ? `<div class="text">仅列出前 ${res.length} 项资源。</div>` : ""}`
+      : ""
+  }
+  ${
+    files.length
+      ? `<div class="text"><p><b>同目录文件</b> ${s.fileTotal ?? files.length} 个${(s.fileTotal ?? files.length) > files.length ? `（仅列出前 ${files.length} 个）` : ""}。DLL/EXE 可与静态导入表和运行时模块对照；“分析”会把它作为新样本打开静态信息。</p></div>
+    <div class="scroll"><table><thead><tr><th>文件</th><th>类型</th><th>架构</th><th>大小</th><th>导出</th><th>关联</th><th></th></tr></thead><tbody>${files
+      .map((f) => {
+        const key = f.name.toLowerCase();
+        const imported = s.imports.some((i) => i.name.toLowerCase() === key);
+        const loaded = seen.has(key);
+        const tags =
+          [
+            imported ? '<span class="badge">导入表</span>' : "",
+            loaded ? '<span class="badge">运行时已加载</span>' : "",
+          ]
+            .filter(Boolean)
+            .join(" ") || "—";
+        return `<tr><td>${esc(f.name)}</td><td>${esc(kindText[f.kind] || "文件")}</td><td>${esc(f.arch || "—")}${f.format ? " " + esc(f.format) : ""}</td><td title="${f.size} B">${bytes(f.size)}</td><td>${f.exports === undefined ? "—" : f.exports}</td><td>${tags}</td><td>${f.kind === "dll" || f.kind === "exe" ? `<button class="outline" type="button" data-act="sibling" data-name="${esc(f.name)}">分析</button>` : ""}</td></tr>`;
+      })
+      .join("")}</tbody></table></div>`
+      : ""
+  }
+  </section>`;
 }
 const thinkingLabels = { off: "关闭", minimal: "极低", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高" };
 function thinkingSelect() {
@@ -267,23 +322,26 @@ function switchHtml(id, label, checked, disabled, title) {
 }
 function fridaSwitch() {
   const on = live();
-  const canStart = !!c && ["static", "failed", "complete", "ended"].includes(c.phase);
+  const dll = s?.kind === "dll";
+  const canStart = !!c && !dll && ["static", "failed", "complete", "ended"].includes(c.phase);
   const disabled = !on && !canStart;
   let title = !c
     ? "请先选择程序"
-    : on
-      ? "关闭：停止 Frida 观测并生成报告（默认保留程序运行）"
-      : c.phase === "complete"
-        ? "重新打开：再次确认运行并启动 Frida，在同一任务里继续观测"
-        : c.phase === "ended"
-          ? "重新打开：再次确认运行并启动 Frida"
-          : "打开并确认后：用 Frida Spawn 在本机运行程序（无沙箱）";
+    : dll
+      ? "DLL 不能直接运行，只支持静态分析；可在加载它的 EXE 任务中打开 Frida 观测运行时模块"
+      : on
+        ? "关闭：停止 Frida 观测并生成报告（默认保留程序运行）"
+        : c.phase === "complete"
+          ? "重新打开：再次确认运行并启动 Frida，在同一任务里继续观测"
+          : c.phase === "ended"
+            ? "重新打开：再次确认运行并启动 Frida"
+            : "打开并确认后：用 Frida Spawn 在本机运行程序（无沙箱）";
   if (!on && canStart && needsAdmin(s) && data?.elevated === false)
     title = "该程序要求管理员权限：打开开关后会请求以管理员身份重新启动 TracePi。" + title;
   return switchHtml("frida-switch", "Frida", on, disabled, title);
 }
 function fridaConfirm() {
-  if (!c || !s) return;
+  if (!c || !s || s.kind === "dll") return;
   if (live()) return openPanel("dynamic-card");
   if (!["static", "failed", "complete", "ended"].includes(c.phase)) return;
   const previous = chat.findLast((t) => t.q && !t.action && !t.error)?.q ?? "";
@@ -377,6 +435,7 @@ function dynamic() {
     <p>验证主模块的运行架构和映像大小，并确认哪些静态导入库出现在运行时模块列表中。</p>
     <p>Frida 以 Spawn 方式启动所选程序。观测期间可以操作程序和连续提问。停止观测后才生成报告。</p></div></section>`
     );
+  const origins = new Map((x.origins ?? []).map((o) => [o.name.toLowerCase(), o]));
   return (
     head +
     `<div class="text"><p>Frida ${esc(d.frida)}　·　${d.mode === "spawn" ? "Spawn　·　" : ""}PID ${d.pid}　·　<span id="elapsed">${d.elapsed} ms</span></p>
@@ -387,8 +446,13 @@ function dynamic() {
     ${d.last ? "" : '<p class="bad">仅获取了第一次快照。</p>'}</div></section>
     <section class="card"><div class="card-head">${icon("layers")}<h2>模块清单</h2><span class="count">${x.modules.length}</span><span class="spacer"></span><button class="outline" data-record="modules">导出模块 CSV</button></div>
     ${d.modulesTruncated ? '<p class="bad">清单已达到 2048 项上限。</p>' : ""}
-    <div class="scroll"><table><thead><tr><th>模块</th><th>直接导入</th><th>${d.mode === "spawn" ? "恢复前" : "首次快照"}</th><th>${d.interactive ? "最新快照" : d.mode === "spawn" ? "恢复后" : "第二次"}</th></tr></thead><tbody>
-    ${x.modules.map((n) => `<tr><td>${esc(n)}</td><td>${x.matched.some((v) => v.toLowerCase() === n.toLowerCase()) ? "是" : "—"}</td><td>${d.first.modules.includes(n) ? "✓" : "—"}</td><td>${d.last?.modules.includes(n) ? "✓" : "—"}</td></tr>`).join("")}</tbody></table></div></section>${injectionCard()}`
+    <div class="scroll"><table><thead><tr><th>模块</th><th>来源</th><th>所在目录</th><th>直接导入</th><th>${d.mode === "spawn" ? "恢复前" : "首次快照"}</th><th>${d.interactive ? "最新快照" : d.mode === "spawn" ? "恢复后" : "第二次"}</th></tr></thead><tbody>
+    ${x.modules
+      .map((n) => {
+        const o = origins.get(n.toLowerCase());
+        return `<tr><td>${esc(n)}</td><td>${o ? esc(originLabels[o.origin] || o.origin) : "—"}</td><td class="muted" title="${esc(o?.path || "")}">${esc(o?.path ? dirOf(o.path) : "—")}</td><td>${x.matched.some((v) => v.toLowerCase() === n.toLowerCase()) ? "是" : "—"}</td><td>${d.first.modules.includes(n) ? "✓" : "—"}</td><td>${d.last?.modules.includes(n) ? "✓" : "—"}</td></tr>`;
+      })
+      .join("")}</tbody></table></div></section>${injectionCard()}`
   );
 }
 // ---------- 第二阶段：功能观察面板 ----------
@@ -657,7 +721,7 @@ function inspectorContent() {
     <p>选择 EXE 后，这里会显示 PE 区段、导入表和文件信息。</p>
     <button class="outline" disabled>${icon("play")}启动 Frida</button>
     <small>完成静态分析后可用</small></div>`;
-  const parts = [dynamic(), watchPanel(), records(c, !!model), sections(), imports()];
+  const parts = [dynamic(), watchPanel(), records(c, !!model), sections(), imports(), exportsCard(), assets()];
   if (c.phase === "complete" || c.tests) parts.push(testsPanel(), testPagePanel());
   if (c.report) parts.push(report());
   return parts.join("");
@@ -675,13 +739,13 @@ function intro() {
   if (!c)
     return `<div class="welcome"><img src="/logo.svg" width="52" alt="">
     <h2>想分析哪个 Windows 程序？</h2>
-    <p>选择本机 EXE 开始静态分析，然后在这里连续提问。</p>
+    <p>选择本机 EXE 或 DLL 开始静态分析，然后在这里连续提问。</p>
     <button class="primary" data-act="new">${icon("file")}选择程序</button></div>`;
   const d = c.dynamic,
     x = data.comparison;
   const text = d
     ? `主模块为 <strong>${esc(d.first.arch)}</strong>，${x.modules.length} 个运行时模块中，有 <strong>${x.matched.length}</strong> 个与静态导入库同名。`
-    : `样本为 <strong>${esc(s.arch)} ${esc(s.format)}</strong> 程序，包含 <strong>${s.sections.length}</strong> 个区段，从 <strong>${s.importTotal}</strong> 个库导入了 <strong>${s.importCount}</strong> 个符号。`;
+    : `样本为 <strong>${esc(s.arch)} ${esc(s.format)}</strong> ${s.kind === "dll" ? "DLL" : "程序"}，包含 <strong>${s.sections.length}</strong> 个区段${s.exports?.length ? `，导出 <strong>${s.exportTotal ?? s.exports.length}</strong> 个符号` : ""}，从 <strong>${s.importTotal}</strong> 个库导入了 <strong>${s.importCount}</strong> 个符号。`;
   const hint = pendingReport()
     ? live()
       ? "在聊天里描述操作和结果；Frida 运行中注入已自动开启，可让 AI 编写 Frida 注入脚本并注入当前进程，动态获取函数调用、入参、返回值等数据。"
@@ -692,7 +756,9 @@ function intro() {
         ? "报告已生成。任务不会锁定：重新打开「Frida」开关可继续观测，停止时会按最新记录更新报告与测试。"
         : d
           ? "快照只说明模块加载情况，无法确认具体函数是否已执行。"
-          : "可以先问我某个区段或依赖库的作用，再用 Frida 对照运行时加载的模块。";
+          : s.kind === "dll"
+            ? "DLL 不能直接运行，只支持静态分析。可以查看导出表、嵌入资源和同目录文件，或回到加载它的 EXE 任务开启 Frida 观测。"
+            : "可以先问我某个区段或依赖库的作用，再用 Frida 对照运行时加载的模块。右侧还会列出嵌入资源、覆盖层和同目录的 DLL/EXE/资源文件。";
   const title = pendingReport()
     ? monitorTitle()
     : c.phase === "failed"
@@ -1259,6 +1325,10 @@ document.addEventListener("click", async (e) => {
     row.classList.add("focus");
     row.scrollIntoView({ block: "nearest" });
     b.classList.add("focus");
+  } else if (a === "sibling") {
+    if (!c) return;
+    const name = b.dataset.name;
+    await task("正在静态分析 " + name + "…", async () => load(await api("sibling", { id: c.id, name })));
   } else if (a === "frida-elevate") {
     if (!c) return;
     const id = c.id;
@@ -1325,8 +1395,8 @@ document.addEventListener("click", async (e) => {
   else if (a === "help")
     popup(
       "使用 TracePi",
-      `<p><strong>1　静态分析</strong><br>点击「新建分析」选择本机 EXE，样本大小不设限制。此阶段只读取文件。点击色块定位区段，展开导入库查看符号。</p>
-  <p><strong>2　Frida 开关</strong><br>聊天框下方的「Frida」开关用于启动和停止观测。打开后核对程序路径并确认，即在本机直接运行程序并启动 Frida，无沙箱，仅运行可信且获授权的程序；再次关闭会停止观测并生成报告（默认保留程序运行）。若程序清单要求管理员权限（requireAdministrator），打开 Frida 开关时会弹出 UAC 请求以管理员身份重新启动 TracePi 并回到当前任务（也可关闭 TracePi 后右键「启动工作台.cmd」以管理员身份运行）。任务不会锁定：生成报告后重新打开「Frida」开关可再次确认运行并在同一任务里继续观测，停止时会按最新记录重新生成报告并更新测试结果。</p>
+      `<p><strong>1　静态分析</strong><br>点击「新建分析」选择本机 EXE 或 DLL，样本大小不设限制。此阶段只读取文件。点击色块定位区段，展开导入库查看符号；「导出表」列出 DLL/EXE 的导出符号；「资源与同目录文件」列出嵌入资源（以 MZ/PE 头开头的会标记为疑似嵌入 DLL/EXE）、PE 末尾覆盖层，以及同目录的 DLL/EXE/资源文件，并与导入表、运行时模块对照，DLL/EXE 可点「分析」单独打开静态信息。DLL 不能直接运行，只支持静态分析。</p>
+  <p><strong>2　Frida 开关</strong><br>聊天框下方的「Frida」开关用于启动和停止观测。打开后核对程序路径并确认，即在本机直接运行程序并启动 Frida，无沙箱，仅运行可信且获授权的程序；再次关闭会停止观测并生成报告（默认保留程序运行）。若程序清单要求管理员权限（requireAdministrator），打开 Frida 开关时会弹出 UAC 请求以管理员身份重新启动 TracePi 并回到当前任务（也可关闭 TracePi 后右键「启动工作台.cmd」以管理员身份运行）。只要没有手动停止且目标程序仍在运行，观测会一直存在：会话意外断开或 TracePi 重启后会自动重新连接到同一进程继续观测。任务不会锁定：生成报告后重新打开「Frida」开关可再次确认运行并在同一任务里继续观测，停止时会按最新记录重新生成报告并更新测试结果。</p>
   <p><strong>3　Frida 注入</strong><br>Frida 运行期间注入自动开启：连接模型后，主聊天可以直接编写 Frida 脚本并通过 frida_inject 注入当前进程，动态获取函数调用、入参、返回值等数据。模型编写的脚本会在目标进程内执行，请先核对脚本内容；脚本错误不影响观测，观测结束后只能查看已回传的数据。</p>
   <p><strong>4　持续功能观察</strong><br>Frida 观测中，在聊天里说出想研究的功能，例如“我要分析导出 PDF 功能”。工作台立即取新快照作为基线，之后后台持续采样并把相邻快照的模块差异写入功能观察表（时间相关，待验证，不等于函数调用）。说“重点看打印相关的变化”可生成新版筛选规则，“再测一次导出 PDF”归档新一轮，“现在分析打印功能”切换目标，“这项操作完成了”结束当前时段并保留 Frida 会话。周期约 2 秒，与页面是否打开无关。</p>
   <p><strong>5　测试与 DLL、测试页面</strong><br>在右侧面板生成观测报告后，从同一份记录生成测试用例（AI 提案或本地默认），结果分为通过、有差异、证据不足；还可把固定的比较规则编译为托管类库 TracePiChecks.dll 与独立测试程序并打开只读独立测试页，支持模块搜索与“仅看变化”筛选。重新观测并停止后，测试结果会按最新记录自动更新。</p>

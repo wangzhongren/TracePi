@@ -163,16 +163,33 @@ export function bindRecords({ current, api, refresh, toast }) {
       const imported = asSet(c.sample.imports.map((item) => item.name)),
         first = asSet(d.first.modules),
         last = asSet(d.last?.modules ?? []);
+      const paths = d.modulePaths ?? {};
+      const selfDir = (c.sample.path || "").toLowerCase().replace(/[\\/][^\\/]*$/, "");
+      const embedded = new Set((c.sample.resources ?? []).filter((r) => r.pe).map((r) => r.name.toLowerCase()));
+      const originText = (path) => {
+        if (!path) return "未知";
+        const lower = path.toLowerCase();
+        const cut = Math.max(lower.lastIndexOf("\\"), lower.lastIndexOf("/"));
+        const file = lower.slice(cut + 1);
+        if (lower.slice(0, cut) === selfDir) return "同目录伴随";
+        if (embedded.has(file)) return "嵌入资源";
+        if (/[\\/]windows[\\/](?:system32|syswow64|winsxs|systemapps|systemresources|servicing)[\\/]/i.test(lower))
+          return "系统";
+        return "其他路径";
+      };
       return csv(
         [
-          ["模块", "直接导入", "初始快照", "最近快照"],
+          ["模块", "直接导入", "初始快照", "最近快照", "路径", "来源"],
           ...(d.modulesSeen ?? [...new Set([...d.first.modules, ...(d.last?.modules ?? [])])]).map((n) => {
             const k = n.toLowerCase();
+            const path = paths[k] ?? "";
             return [
               n,
               imported.has(k) ? "是" : "否",
               first.has(k) ? "是" : "否",
               d.last ? (last.has(k) ? "是" : "否") : "未知",
+              path,
+              originText(path),
             ];
           }),
         ],

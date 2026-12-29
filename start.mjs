@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { readFileSync, existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, resolve, dirname } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
@@ -256,6 +256,8 @@ async function waitForServer(origin, ms) {
 
 export async function start({ dir, port = 0, open = false, settingsDir, sampleInterval = 2000, exitOnHandoff = false } = {}) {
   const flow = new Workflow(dir);
+  // 上次服务退出时用户没有手动停止的观测：目标进程仍在运行时自动重新连接继续观测。
+  await flow.recover();
   // 样本要求 requireAdministrator 时只有 TracePi 自身提权后才能被 Frida spawn；whoami 的完整性级别 SID 判断当前是否管理员。
   // 必须用 System32 下的绝对路径，避免 PATH 中 Git 等自带的 Unix whoami 抢先。
   const elevated = (() => {
@@ -618,6 +620,17 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
           const path = a.op === "demo" ? demo : await worker("pick");
           if (!path) return { cancelled: true };
           const c = await flow.analyze(path);
+          selectedId = c.id;
+          return state(c);
+        }
+        case "sibling": {
+          if (flow.pending) throw Error("请先停止当前观测并生成报告。");
+          const owner = a.id ? flow.read(a.id) : flow.current;
+          const name = typeof a.name === "string" ? a.name : "";
+          const entry = owner?.sample.files?.find((f) => f.name === name);
+          if (!owner || !entry || !["dll", "exe"].includes(entry.kind))
+            throw Error("只能分析同目录列表中的 DLL 或 EXE 文件。");
+          const c = await flow.analyze(join(dirname(owner.sample.path), entry.name));
           selectedId = c.id;
           return state(c);
         }

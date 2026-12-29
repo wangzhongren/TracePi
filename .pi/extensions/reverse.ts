@@ -125,13 +125,21 @@ type Sample = {
   image: number;
   subsystem: string;
   elevation?: string | null;
+  kind?: "exe" | "dll";
+  exports?: { name: string; ordinal: number; forwarder?: string }[];
+  exportTotal?: number;
+  resources?: { type: string; name: string; lang: number; size: number; pe?: { arch: string; format: string } }[];
+  resourceTotal?: number;
+  overlay?: number;
+  files?: { name: string; kind: "dll" | "exe" | "file"; size: number; arch?: string; format?: string; exports?: number }[];
+  fileTotal?: number;
   pefile: string;
   importTotal: number;
   importCount: number;
   sections: { name: string; rva: number; size: number; virtual: number; flags: string; entropy: number }[];
   imports: { name: string; count: number; symbols: string[] }[];
 };
-type Shot = { arch: string; main: string; modules: string[]; image: number };
+type Shot = { arch: string; main: string; modules: string[]; paths?: string[]; image: number };
 type Observation = {
   mode?: "spawn";
   interactive?: boolean;
@@ -139,6 +147,8 @@ type Observation = {
   samples?: number;
   modulesSeen?: string[];
   modulesTruncated?: boolean;
+  // 模块名（小写）到加载路径的映射，用于区分同目录伴随文件、嵌入资源与系统库。
+  modulePaths?: Record<string, string>;
   sha: string;
   pid: number;
   frida: string;
@@ -260,6 +270,8 @@ type Case = {
   injections?: Injections;
   // 之前观测会话累计的采样数；重新开始观测时新会话的采样编号从这里继续。
   sampleBase?: number;
+  // 观测重连前累计的运行时长（毫秒），重连后新的 worker 计时从这里继续。
+  elapsedBase?: number;
   chat?: {
     q: string;
     a: string;
@@ -281,8 +293,11 @@ type Review = { goal: string; model: string; ask: (record: Case, prompt: string)
 
 // One private pipe per newly spawned child. Only fixed sample/stop commands and
 // AI-authored Frida probe scripts (sent over the pipe, never as process ids) are accepted.
-function openObserver(sample: Sample) {
-  const proc = spawn(python, ["-I", join(root, "worker.py"), "watch", sample.path, sample.sha], {
+// attach 模式重新连接到仍在运行的目标进程（不启动新进程），用于观测连接中断或服务重启后继续观测。
+function openObserver(sample: Sample, attach?: { pid: number; base: number }) {
+  const args = ["-I", join(root, "worker.py"), attach ? "attach" : "watch", sample.path, sample.sha];
+  if (attach) args.push(String(attach.pid), String(Math.max(1, attach.base)));
+  const proc = spawn(python, args, {
     windowsHide: true,
     stdio: ["pipe", "pipe", "ignore"],
     cwd: root,
@@ -298,6 +313,12 @@ function openObserver(sample: Sample) {
     lines.close();
     proc.stdout.destroy();
   }
+  function kill() {
+    close();
+    try {
+      proc.kill();
+    } catch {}
+  }
   proc.on("error", close);
   proc.stdin.on("error", close);
   proc.stdout.on("error", close);
@@ -309,7 +330,7 @@ function openObserver(sample: Sample) {
         close();
         proc.kill();
       },
-      command ? (object ? 15000 : 8000) : 60000,
+      command ? (object ? 15000 : 8000) : attach ? 30000 : 60000,
     );
     try {
       if (command) proc.stdin.write((typeof command === "string" ? command : JSON.stringify(command)) + "\n");
@@ -333,7 +354,7 @@ function openObserver(sample: Sample) {
     );
     return run;
   }
-  return { request, close };
+  return { request, close, kill };
 }
 const endLabels = {
   running: "观测中",
@@ -349,12 +370,69 @@ const md = (s: string) =>
 
 function rememberModules(d: Observation, previous?: Observation) {
   const names = new Map<string, string>();
-  for (const name of [...(previous?.modulesSeen ?? []), ...d.first.modules, ...(d.last?.modules ?? [])]) {
-    const key = name.toLowerCase();
-    if (!names.has(key)) names.set(key, name);
-  }
+  const paths: Record<string, string> = { ...(previous?.modulePaths ?? {}) };
+  const add = (list: string[], listPaths?: string[]) => {
+    list.forEach((name, i) => {
+      const key = name.toLowerCase();
+      if (!names.has(key)) names.set(key, name);
+      const path = listPaths?.[i];
+      if (path && !paths[key]) paths[key] = path;
+    });
+  };
+  if (previous?.modulesSeen) add(previous.modulesSeen);
+  add(d.first.modules, d.first.paths);
+  if (d.last) add(d.last.modules, d.last.paths);
   d.modulesSeen = Array.from(names.values()).slice(0, 2048);
   d.modulesTruncated = previous?.modulesTruncated || names.size > 2048;
+  if (Object.keys(paths).length) d.modulePaths = paths;
+}
+
+export type ModuleOrigin = {
+  name: string;
+  path: string;
+  origin: "same" | "embedded" | "system" | "other" | "unknown";
+};
+export const originLabels: Record<ModuleOrigin["origin"], string> = {
+  same: "同目录伴随",
+  embedded: "嵌入资源",
+  system: "系统",
+  other: "其他路径",
+  unknown: "未知",
+};
+
+const SYSTEM_DIR = /[\\/]windows[\\/](?:system32|syswow64|winsxs|systemapps|systemresources|servicing)[\\/]/i;
+
+function sampleDirectory(p: string) {
+  const lower = String(p ?? "").toLowerCase();
+  const cut = Math.max(lower.lastIndexOf("\\"), lower.lastIndexOf("/"));
+  return cut > 0 ? lower.slice(0, cut) : lower;
+}
+
+// 按加载路径把运行时模块归类：同目录伴随文件、与嵌入的 PE 资源同名、Windows 系统目录或其他。
+export function moduleOrigins(c: Case): ModuleOrigin[] {
+  const d = c.dynamic;
+  if (!d) return [];
+  const modules = d.modulesSeen ?? [...new Set([...d.first.modules, ...(d.last?.modules ?? [])])];
+  const paths = d.modulePaths ?? {};
+  const folderOfSample = sampleDirectory(c.sample.path);
+  const embedded = new Set((c.sample.resources ?? []).filter((r) => r.pe).map((r) => r.name.toLowerCase()));
+  return modules.map((name) => {
+    const path = paths[name.toLowerCase()] ?? "";
+    if (!path) return { name, path, origin: "unknown" as const };
+    const lower = path.toLowerCase();
+    const cut = Math.max(lower.lastIndexOf("\\"), lower.lastIndexOf("/"));
+    const file = lower.slice(cut + 1);
+    const folder = lower.slice(0, cut);
+    const origin: ModuleOrigin["origin"] =
+      folder === folderOfSample
+        ? "same"
+        : embedded.has(file)
+          ? "embedded"
+          : SYSTEM_DIR.test(lower)
+            ? "system"
+            : "other";
+    return { name, path, origin };
+  });
 }
 
 export function compare(c: Case) {
@@ -369,6 +447,7 @@ export function compare(c: Case) {
     modules,
     matched,
     missing,
+    origins: moduleOrigins(c),
     archMatch: d.first.arch === s.arch,
     imageMatch: d.first.image === s.image,
   };
@@ -528,6 +607,8 @@ export function renderReport(c: Case) {
     "",
     "入口 RVA " + hex(s.entry) + "，映像大小 " + s.image + " 字节。",
     ...(s.elevation ? ["", "执行级别 " + s.elevation + (elevationText[s.elevation] ?? "")] : []),
+    ...(s.kind === "dll" ? ["", "样本类型　DLL（动态链接库）"] : []),
+    ...(s.overlay ? ["", "覆盖层　PE 末尾还有 " + s.overlay + " 字节附加数据（未解析）。"] : []),
     "",
     "| 区段 | RVA | 原始字节 | 虚拟字节 | 权限 | 熵 |",
     "|---|---|---:|---:|---|---:|",
@@ -543,6 +624,62 @@ export function renderReport(c: Case) {
     "",
     ...s.imports.map((i) => "- " + md(i.name) + "（" + i.count + "） " + i.symbols.map(md).join("、")),
     "",
+    ...(s.exports?.length
+      ? [
+          "### 导出表（" +
+            (s.exportTotal ?? s.exports.length) +
+            " 个符号" +
+            ((s.exportTotal ?? 0) > s.exports.length ? "，列出前 " + s.exports.length + " 个" : "") +
+            "）",
+          "",
+          s.exports.map((e) => md(e.name) + (e.forwarder ? " → " + md(e.forwarder) : "")).join("、"),
+          "",
+        ]
+      : []),
+    ...(s.resources?.length
+      ? [
+          "### 嵌入资源（共 " +
+            (s.resourceTotal ?? s.resources.length) +
+            " 项" +
+            (s.resources.some((r) => r.pe) ? "，含嵌入 PE" : "") +
+            "）",
+          "",
+          "| 类型 | 名称 | 语言 | 大小 | 嵌入 PE |",
+          "|---|---|---:|---:|---|",
+          ...s.resources.map(
+            (r) =>
+              "| " +
+              [md(r.type), md(r.name), r.lang, r.size, r.pe ? r.pe.arch + " " + r.pe.format : "—"].join(" | ") +
+              " |",
+          ),
+          "",
+        ]
+      : []),
+    ...(s.files?.length
+      ? [
+          "### 同目录文件（共 " +
+            (s.fileTotal ?? s.files.length) +
+            " 个" +
+            ((s.fileTotal ?? 0) > s.files.length ? "，列出前 " + s.files.length + " 个" : "") +
+            "）",
+          "",
+          "| 文件 | 类型 | 架构 | 大小 | 导出 |",
+          "|---|---|---|---:|---:|",
+          ...s.files.map(
+            (f) =>
+              "| " +
+              [
+                md(f.name),
+                f.kind === "dll" ? "DLL" : f.kind === "exe" ? "EXE" : "文件",
+                (f.arch ?? "—") + (f.format ? " " + f.format : ""),
+                f.size,
+                f.exports === undefined ? "—" : String(f.exports),
+              ].join(" | ") +
+              " |",
+          ),
+          "",
+        ]
+      : []),
     "## Frida 动态观测",
     "",
     "观测时间 " + c.observedAt,
@@ -587,6 +724,15 @@ export function renderReport(c: Case) {
           (d.modulesTruncated ? "已达 2048 项上限。" : ""),
         "",
         d.modulesSeen.map(md).join("、"),
+      );
+    const nonSystem = moduleOrigins(c).filter((o) => o.path && o.origin !== "system");
+    if (nonSystem.length)
+      lines.push(
+        "",
+        "### 非系统模块的加载路径",
+        "",
+        ...nonSystem.slice(0, 80).map((o) => "- " + md(o.name) + "（" + originLabels[o.origin] + "）　" + md(o.path)),
+        ...(nonSystem.length > 80 ? ["", "仅列出前 80 项。"] : []),
       );
     lines.push("", "## 功能调用记录", "");
     if (!c.calls?.length) lines.push("未录入调用记录。模块快照无法确认具体函数调用。");
@@ -760,7 +906,8 @@ export class Workflow {
     if (!/^[0-9a-f-]{36}$/.test(id)) throw Error("无效任务");
     const record = JSON.parse(readFileSync(join(this.dir, id, "case.json"), "utf8"));
     if (record.id !== id) throw Error("记录不匹配");
-    // A saved PID is never authority to resume or close an application.
+    // A saved PID is never authority to launch or close an application. Service restart
+    // recovery (recover) may only re-attach for observation after verifying the main module name.
     if (record.phase === "observing") {
       record.phase = "ended";
       if (record.dynamic) record.dynamic.status = "disconnected";
@@ -1488,6 +1635,8 @@ export class Workflow {
     }
     if (!["static", "failed", "complete", "ended"].includes(c.phase) || c.sample.sha !== confirmedSha)
       throw Error("需要当前任务的静态结果和匹配的运行确认。");
+    if (c.sample.kind === "dll")
+      throw Error("DLL 不能直接运行，只支持静态分析。可以在加载它的 EXE 任务中打开 Frida 观测。");
     this.current = c;
     this.busy = true;
     try {
@@ -1501,6 +1650,7 @@ export class Workflow {
         review: undefined,
         // 采样编号跨会话连续递增，watch 与注入事件的采样编号不会重复。
         sampleBase: c.dynamic?.samples ?? c.sampleBase ?? 0,
+        elapsedBase: 0,
       };
       if (review) {
         base.review = { goal: review.goal, model: review.model };
@@ -1595,30 +1745,134 @@ export class Workflow {
     }
   }
 
+  // 观测会话意外断开（worker 退出、采样超时或 Frida 会话丢失）时，尝试重新连接到仍在运行的同一目标进程。
+  // 成功返回 attach worker 的首次快照回复；目标进程已退出返回 "gone"；否则返回 undefined。
+  // 只附着并核对主模块名称，不启动新进程，也不会结束目标程序。
+  private async reattach(c: Case): Promise<WireReply | "gone" | undefined> {
+    const d = c.dynamic;
+    this.observer?.kill();
+    this.observer = undefined;
+    if (!d?.pid) return undefined;
+    const base = Math.max(1, (d.samples ?? 1) - (c.sampleBase ?? 0));
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await new Promise((ok) => setTimeout(ok, 500));
+      const obs = openObserver(c.sample, { pid: d.pid, base });
+      try {
+        const raw = await obs.request();
+        if (raw.status === "disconnected") {
+          obs.kill();
+          continue;
+        }
+        this.observer = obs;
+        return raw;
+      } catch (err) {
+        obs.kill();
+        if (err instanceof Error && err.message.includes("目标进程已退出")) return "gone";
+      }
+    }
+    return undefined;
+  }
+
+  // 服务重启后恢复观测：磁盘上的任务仍为 observing（用户没有手动停止）且目标进程仍在运行时，
+  // 重新连接到同一进程继续采样，直到用户手动停止或目标程序退出。
+  async recover() {
+    let ids: string[] = [];
+    try {
+      ids = readdirSync(this.dir);
+    } catch {
+      return;
+    }
+    for (const id of ids) {
+      if (!/^[0-9a-f-]{36}$/.test(id)) continue;
+      let saved: Case;
+      try {
+        saved = JSON.parse(readFileSync(join(this.dir, id, "case.json"), "utf8"));
+      } catch {
+        continue;
+      }
+      if (saved?.id !== id || saved.phase !== "observing" || !saved.dynamic?.pid) continue;
+      if (this.pending) return;
+      this.current = saved;
+      const again = await this.reattach(saved);
+      if (!again || again === "gone" || again.status !== "running") {
+        this.observer?.kill();
+        this.observer = undefined;
+        this.current = undefined;
+        continue;
+      }
+      saved.elapsedBase = saved.dynamic.elapsed ?? 0;
+      saved.chat = [
+        ...(saved.chat ?? []),
+        {
+          q: "",
+          a: "TracePi 重新启动后检测到上次的观测尚未手动停止，已自动重新连接到同一进程并继续观测。",
+          action: "dynamic",
+          source: "工作台",
+          phase: "observing",
+          time: Date.now(),
+        },
+      ];
+      await this.capture(saved, "sample").catch(() => undefined);
+      return;
+    }
+  }
+
   private async capture(c: Case, command: ObserverCommand) {
-    let reply: WireReply;
-    let failed = false;
+    const stopping = command === "stop" || command === "stop-close";
+    let reply: WireReply | undefined;
+    let failed = false,
+      reason = "",
+      reconnected = false;
     try {
       if (!this.observer) throw Error("会话已断开。");
       reply = await this.observer.request(command);
-    } catch {
+      if (reply.status === "disconnected" && !stopping) {
+        const again = await this.reattach(c);
+        if (again === "gone") reply = { ...c.dynamic!, status: "exited" };
+        else if (again) {
+          reply = again;
+          reconnected = true;
+        }
+      }
+    } catch (err) {
       failed = true;
-      reply = { ...c.dynamic!, status: "disconnected" };
+      reason = (err instanceof Error ? err.message : String(err)).slice(0, 160);
+      if (!stopping) {
+        const again = await this.reattach(c);
+        if (again === "gone") {
+          failed = false;
+          reason = "";
+          reply = { ...c.dynamic!, status: "exited" };
+        } else if (again) {
+          failed = false;
+          reason = "";
+          reconnected = true;
+          reply = again;
+        }
+      }
+      if (failed) reply = { ...c.dynamic!, status: "disconnected" };
     }
+    if (!reply) reply = { ...c.dynamic!, status: "disconnected" };
     const rawEvents = failed || !Array.isArray(reply.events) ? [] : reply.events;
     const wireInject = failed ? undefined : reply.inject;
     const droppedFromWire = failed ? 0 : Number(reply.eventsDropped) || 0;
     const { events: _events, inject: _inject, eventsDropped: _dropped, ...snapshot } = reply;
     const base = this.current?.id === c.id ? this.current : c;
     // worker 每次启动从 1 计数；加上 sampleBase 让采样编号跨观测会话连续递增。
+    // 重连后的新 worker 从上次的采样编号继续，运行时长也从上次累计值继续。
+    const elapsedBase = reconnected ? (base.dynamic?.elapsed ?? 0) : (base.elapsedBase ?? 0);
     const d: Observation = failed
       ? snapshot
-      : { ...snapshot, samples: (base.sampleBase ?? 0) + (snapshot.samples ?? 0) };
+      : {
+          ...snapshot,
+          samples: (base.sampleBase ?? 0) + (snapshot.samples ?? 0),
+          elapsed: elapsedBase + (snapshot.elapsed ?? 0),
+        };
     rememberModules(d, base.dynamic);
     const at = new Date().toISOString();
     const ingested = ingestSnapshot(base, d, { at, failed });
     const phase = d.status === "running" ? "observing" : "ended";
-    const injections = mergeInjections(
+    let injections = mergeInjections(
       base.injections,
       command,
       wireInject ?? (failed && typeof command === "object" && command.cmd === "inject"
@@ -1630,10 +1884,19 @@ export class Workflow {
       at,
       phase === "ended",
     );
+    // 重连后的进程里不再有之前的注入脚本，全部标记为已停止。
+    if (reconnected && injections)
+      injections = {
+        ...injections,
+        scripts: injections.scripts.map((s) =>
+          s.removedAt ? s : { ...s, removedAt: at, error: s.error ?? "观测重连后脚本已停止，需要重新注入。" },
+        ),
+      };
     const next: Case = {
       ...base,
       dynamic: d,
       phase,
+      elapsedBase,
       watches: ingested.watches,
       idle: ingested.idle,
       ...(injections ? { injections } : {}),
@@ -1648,17 +1911,30 @@ export class Workflow {
           ...(next.chat ?? []),
           {
             q: "",
-            a: endLabels[d.status!] + "。已保留快照，等待手动生成报告。",
+            a: endLabels[d.status!] + (reason ? "（" + reason + "）" : "") + "。已保留快照，等待手动生成报告。",
             action: "dynamic",
             source: "工作台",
             phase: "ended",
             time: Date.now(),
           },
         ];
+    } else if (reconnected && command === "sample") {
+      next.chat = [
+        ...(next.chat ?? []),
+        {
+          q: "",
+          a: "观测连接中断，已自动重新连接到同一进程并继续观测。",
+          action: "dynamic",
+          source: "工作台",
+          phase: "observing",
+          time: Date.now(),
+        },
+      ];
     }
     this.current = next;
     if (
       next.phase === "ended" ||
+      reconnected ||
       ingested.changed ||
       (d.samples ?? 0) % 15 === 0 ||
       JSON.stringify(base.dynamic?.last) !== JSON.stringify(d.last)
@@ -1800,8 +2076,38 @@ export function evidence(c: Case) {
       format: s.format,
       subsystem: s.subsystem,
       elevation: s.elevation ?? undefined,
+      kind: s.kind ?? "exe",
       entry: s.entry,
       image: s.image,
+      overlay: s.overlay || undefined,
+      exports: s.exports?.length
+        ? {
+            total: s.exportTotal ?? s.exports.length,
+            symbols: s.exports
+              .slice(0, 60)
+              .map((e) => e.name + (e.forwarder ? " → " + e.forwarder : "")),
+          }
+        : undefined,
+      resources: s.resources?.length
+        ? {
+            total: s.resourceTotal ?? s.resources.length,
+            items: s.resources.slice(0, 24).map((r) => ({
+              type: r.type,
+              name: r.name,
+              size: r.size,
+              pe: r.pe ? r.pe.arch + " " + r.pe.format : undefined,
+            })),
+          }
+        : undefined,
+      companions: s.files?.some((f) => f.kind !== "file")
+        ? {
+            total: s.files.filter((f) => f.kind !== "file").length,
+            items: s.files
+              .filter((f) => f.kind !== "file")
+              .slice(0, 24)
+              .map((f) => ({ name: f.name, kind: f.kind, arch: f.arch, exports: f.exports })),
+          }
+        : undefined,
       sections: s.sections,
     },
     S2: {
@@ -1825,6 +2131,16 @@ export function evidence(c: Case) {
           truncated: d.modulesTruncated || d.modulesSeen.length > 512,
         }
       : undefined,
+    // 只给出分类结果，不把本机绝对路径发给模型。
+    moduleOrigins: (() => {
+      const list = moduleOrigins(c).filter((o) => o.origin !== "system" && o.origin !== "unknown");
+      return list.length
+        ? {
+            count: list.length,
+            items: list.slice(0, 60).map((o) => ({ module: o.name, origin: originLabels[o.origin] })),
+          }
+        : undefined;
+    })(),
     callNoteCount: c.calls?.length ?? 0,
     comparison: compare(c),
     watch: (c.watches ?? []).length ? watchBrief(c) : undefined,
