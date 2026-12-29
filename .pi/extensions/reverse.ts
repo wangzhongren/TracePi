@@ -238,6 +238,8 @@ type Case = {
   tests?: TestRun;
   dll?: DllInfo;
   injections?: Injections;
+  // 之前观测会话累计的采样数；重新开始观测时新会话的采样编号从这里继续。
+  sampleBase?: number;
   chat?: {
     q: string;
     a: string;
@@ -883,12 +885,12 @@ export class Workflow {
     }
     return { featureId, round, features };
   }
-  // 静态阶段先说出目标：标记为“等待启动”，取得有效快照后才开始观察。
+  // 尚未观测时先说出目标：标记为“等待启动”，取得有效快照后才开始观察。
   queueWatch(id: string, rawName: string): { record: Case; watch: Watch } {
     if (this.busy) throw Error("工作台正忙，请稍后再试。");
     const c = this.read(id);
     if (this.current?.id !== id) throw Error("只能为当前任务预定观察目标。");
-    if (!["static", "failed"].includes(c.phase)) throw Error("当前阶段不能预定观察目标。");
+    if (c.phase === "observing") throw Error("Frida 正在观测中，可直接说出功能目标开始观察。");
     const name = cleanWatchName(rawName);
     const at = new Date().toISOString();
     const watches = cloneWatches(c.watches);
@@ -1328,17 +1330,13 @@ export class Workflow {
     const record = this.saveTests(id, run);
     return { record, run };
   }
-  // 重新测试只读取同一份记录，不重新启动 EXE。
-  runTests(id: string): { record: Case; run: TestRun } {
-    if (this.busy) throw Error("工作台正忙，请稍后再试。");
-    const c = this.read(id);
-    const ready = testReadiness(c);
-    if (!ready.ok) throw Error(ready.reason);
-    if (!c.tests?.candidates?.length) throw Error("尚无测试用例，请先生成测试用例。");
-    const jsResults = evaluateCandidates(c.tests.candidates, c);
-    const checked = this.independentCheck(c, c.tests.candidates, jsResults);
+  // 按当前记录重新计算已有候选测试用例的结果（本地核对器 + 独立测试程序）。
+  private evaluateTests(c: Case): TestRun {
+    const candidates = c.tests!.candidates;
+    const jsResults = evaluateCandidates(candidates, c);
+    const checked = this.independentCheck(c, candidates, jsResults);
     const run: TestRun = {
-      ...c.tests,
+      ...c.tests!,
       at: new Date().toISOString(),
       results: checked.results,
       review: reviewFeatures(c),
@@ -1347,6 +1345,16 @@ export class Workflow {
       ...(checked.note ? { note: checked.note } : {}),
     };
     if (checked.consistent === undefined) delete run.consistentWithJs;
+    return run;
+  }
+  // 重新测试只读取同一份记录，不重新启动 EXE。
+  runTests(id: string): { record: Case; run: TestRun } {
+    if (this.busy) throw Error("工作台正忙，请稍后再试。");
+    const c = this.read(id);
+    const ready = testReadiness(c);
+    if (!ready.ok) throw Error(ready.reason);
+    if (!c.tests?.candidates?.length) throw Error("尚无测试用例，请先生成测试用例。");
+    const run = this.evaluateTests(c);
     const record = this.saveTests(id, run);
     return { record, run };
   }
@@ -1424,24 +1432,13 @@ export class Workflow {
     try {
       const s: Sample = await worker("static", resolve(path));
       if (!s.sections.length || !s.sha || !s.arch) throw Error("静态证据不足。");
-      if (resume && (resume.sample.sha !== s.sha || resume.phase === "complete"))
+      if (resume && resume.sample.sha !== s.sha)
         throw Error("文件与原任务不符。请重新选择原始文件或新建分析。");
-      const c: Case = {
-        id: resume?.id ?? randomUUID(),
-        created: resume?.created ?? new Date().toISOString(),
-        chat: resume?.chat ?? [],
-        features: resume?.features,
-        watches: resume?.watches,
-        idle: resume?.idle,
-        tests: resume?.tests,
-        dll: resume?.dll,
-        sample: s,
-        example: s.path.toLowerCase() === demo.toLowerCase(),
-        phase: resume?.phase === "failed" ? "failed" : "static",
-        ...(resume?.phase === "failed"
-          ? { observedAt: resume.observedAt, report: resume.report, error: resume.error }
-          : {}),
-      };
+      const example = s.path.toLowerCase() === demo.toLowerCase();
+      // 历史任务（包括已生成报告的任务）按原记录恢复：快照、报告、测试与注入数据都保留，可继续观测。
+      const c: Case = resume
+        ? { ...resume, sample: s, example, phase: resume.phase === "observing" ? "ended" : resume.phase }
+        : { id: randomUUID(), created: new Date().toISOString(), chat: [], sample: s, example, phase: "static" };
       this.current = c;
       if (!c.example || resume) this.save(c);
       return c;
@@ -1449,46 +1446,55 @@ export class Workflow {
       this.busy = false;
     }
   }
+  // 启动或重新启动 Frida 观测。生成报告后任务不会锁定：再次打开「Frida」开关即可在同一任务里继续观测。
   async observe(id: string, confirmedSha: string, review?: Review) {
     const c = this.current;
     if (
       this.busy ||
       !c ||
       c.id !== id ||
-      !["static", "failed"].includes(c.phase) ||
+      !["static", "failed", "complete", "ended"].includes(c.phase) ||
       c.sample.sha !== confirmedSha
     )
       throw Error("需要当前任务的静态结果和匹配的运行确认。");
     this.busy = true;
     try {
-      const next: Case = {
+      const prior: Case = c;
+      const base: Case = {
         ...c,
         phase: "static",
         dynamic: undefined,
         error: undefined,
         report: undefined,
         review: undefined,
+        // 采样编号跨会话连续递增，watch 与注入事件的采样编号不会重复。
+        sampleBase: c.dynamic?.samples ?? c.sampleBase ?? 0,
       };
       if (review) {
-        next.review = { goal: review.goal, model: review.model };
+        base.review = { goal: review.goal, model: review.model };
         const plan = await review
           .ask(
-            { ...next, phase: "static" },
+            { ...base, phase: "static" },
             "分析目标：" +
               review.goal +
               "。调用 reverse_evidence。根据静态证据提出一条可用主模块或加载库快照核对的假设，附 [S1] 或 [S2]，限 150 字。",
           )
           .catch(() => "");
-        if (/\[S[12]\]/.test(plan) && !/\[D\d+\]/.test(plan)) next.review.plan = plan.slice(0, 1200);
+        if (/\[S[12]\]/.test(plan) && !/\[D\d+\]/.test(plan)) base.review.plan = plan.slice(0, 1200);
       }
-      next.observedAt = new Date().toISOString();
-      this.observer = openObserver(next.sample);
+      base.observedAt = new Date().toISOString();
+      this.observer = openObserver(base.sample);
       this.review = review;
+      let next: Case;
       try {
-        const d = await this.observer.request();
+        const raw = await this.observer.request();
+        const { events: _events, inject: _inject, eventsDropped: _dropped, ...snapshot } = raw;
+        const d: Observation = {
+          ...snapshot,
+          samples: (base.sampleBase ?? 0) + (snapshot.samples ?? 0),
+        };
         rememberModules(d);
-        next.dynamic = d;
-        next.phase = d.status === "running" ? "observing" : "ended";
+        next = { ...base, dynamic: d, phase: d.status === "running" ? "observing" : "ended" };
         let started: Watch[] = [];
         if (next.phase === "observing" && d.last?.modules?.length) {
           const activation = activatePending({ watches: next.watches }, d, new Date().toISOString());
@@ -1506,7 +1512,7 @@ export class Workflow {
             action: "dynamic",
             a:
               (next.phase === "observing"
-                ? `Frida 已启动。首次快照记录了 ${d.first.modules.length} 个模块。你可以操作程序，随时提问，完成后手动停止并生成报告。主聊天现在可以编写 Frida 注入脚本并注入当前进程，动态获取函数调用、入参、返回值等数据。`
+                ? `Frida 已启动。首次快照记录了 ${d.first.modules.length} 个模块。你可以操作程序，随时提问，完成后手动停止并生成报告。Frida 运行期间主聊天可直接编写 Frida 注入脚本并注入当前进程，动态获取函数调用、入参、返回值等数据。`
                 : "程序已经退出或观测已断开。已保留最后一次有效快照，等待手动生成报告。") +
               (started.length
                 ? `\n已开始观察「${started.map((w) => w.name).join("」「")}」，基线采样 #${d.samples}。`
@@ -1515,8 +1521,27 @@ export class Workflow {
         ];
       } catch (err) {
         this.disconnect();
-        next.phase = "failed";
-        next.error = err instanceof Error ? err.message : "观测启动失败。";
+        const message = err instanceof Error ? err.message : "观测启动失败。";
+        if (prior.phase === "complete" || prior.phase === "ended") {
+          // 重新启动失败时保留原有快照、报告和测试，只记录失败原因。
+          next = {
+            ...prior,
+            error: message,
+            chat: [
+              ...(prior.chat ?? []),
+              {
+                q: "",
+                a: "重新启动 Frida 失败：" + message,
+                source: "工作台",
+                phase: prior.phase,
+                time: Date.now(),
+                action: "dynamic",
+              },
+            ],
+          };
+        } else {
+          next = { ...base, phase: "failed", error: message };
+        }
       }
       this.current = next;
       this.save(next);
@@ -1552,8 +1577,11 @@ export class Workflow {
     const wireInject = failed ? undefined : reply.inject;
     const droppedFromWire = failed ? 0 : Number(reply.eventsDropped) || 0;
     const { events: _events, inject: _inject, eventsDropped: _dropped, ...snapshot } = reply;
-    const d: Observation = snapshot;
     const base = this.current?.id === c.id ? this.current : c;
+    // worker 每次启动从 1 计数；加上 sampleBase 让采样编号跨观测会话连续递增。
+    const d: Observation = failed
+      ? snapshot
+      : { ...snapshot, samples: (base.sampleBase ?? 0) + (snapshot.samples ?? 0) };
     rememberModules(d, base.dynamic);
     const at = new Date().toISOString();
     const ingested = ingestSnapshot(base, d, { at, failed });
@@ -1663,10 +1691,12 @@ export class Workflow {
         if (refs.every((r) => valid.includes(r)) && /\[S[12]\]/.test(text) && /\[D[12]\]/.test(text))
           next.review.conclusion = text.slice(0, 1800);
       }
+      // 任务不会锁定：已有测试按最新记录重新核对，报告随最新记录重新生成。
+      if (next.tests?.candidates?.length) next.tests = this.evaluateTests(next);
       next.report = renderReport(next);
       const match = compare(next);
       const note = match
-        ? `已完成 Frida 观测。列出的 ${next.sample.imports.length} 个导入库中，${match.matched.length} 个在运行时出现。报告已生成。`
+        ? `Frida 观测已结束。列出的 ${next.sample.imports.length} 个导入库中，${match.matched.length} 个在运行时出现。报告已生成，可随时重新打开「Frida」开关继续观测。`
         : "本次动态验证未完成。已生成部分报告，可以查看原因或重新验证。";
       next.chat = [
         ...(c.chat ?? []),
@@ -1690,6 +1720,7 @@ export class Workflow {
 
 // Keep local paths, hashes, PIDs and raw files out of model evidence.
 export function injectionEvidence(c: Case) {
+  // Frida 开关打开（观测运行中）时自动开放注入能力，无需单独的注入开关。
   const running = c.phase === "observing" && !!c.dynamic?.interactive && c.dynamic.status === "running";
   const scripts = (c.injections?.scripts ?? []).map((s) => ({
     id: s.id,
@@ -1707,18 +1738,18 @@ export function injectionEvidence(c: Case) {
     data: e.data.slice(0, 600),
   }));
   const dropped = c.injections?.dropped ?? 0;
-  if (!running && !scripts.length && !events.length) return undefined;
   if (running)
     return {
       available: true,
       tool: "frida_inject",
       note:
-        "Frida 会话正在运行：主聊天可以编写 Frida JavaScript 程序并通过 frida_inject 注入当前进程，动态获取函数调用、入参、返回值等数据。" +
+        "Frida 会话正在运行，注入已自动开启：主聊天可以编写 Frida JavaScript 程序并通过 frida_inject 注入当前进程，动态获取函数调用、入参、返回值等数据。" +
         "脚本在目标进程内运行，用 send(数据) 回传，注入后随采样返回；可用 action=events 读取新事件，action=unload 卸载脚本。",
       scripts,
       events,
       ...(dropped ? { dropped } : {}),
     };
+  if (!scripts.length && !events.length) return undefined;
   return {
     available: false,
     note: "Frida 观测已结束，不能再注入脚本或获取新事件，只能引用已采集的事件。",
@@ -1779,6 +1810,21 @@ export function evidence(c: Case) {
   };
 }
 
+// 对模型开放的全部工具：任务证据与 Frida 注入，以及文件读写（read/write/edit/grep/find/ls）
+// 和命令执行（bash/powershell，可用来运行脚本或删除文件）。
+export const AGENT_TOOLS = [
+  "reverse_evidence",
+  "frida_inject",
+  "read",
+  "write",
+  "edit",
+  "grep",
+  "find",
+  "ls",
+  "bash",
+  "powershell",
+];
+
 export function register(
   pi: ExtensionAPI,
   flow: Workflow,
@@ -1786,12 +1832,12 @@ export function register(
   suggest?: (action: string) => void,
 ) {
   pi.on("session_start", async (_evt, ctx) => {
-    pi.setActiveTools(["reverse_evidence", "frida_inject"]);
+    pi.setActiveTools([...AGENT_TOOLS]);
     ctx.ui.setStatus("reverse", "TracePi · /reverse");
   });
   pi.on("tool_call", async (e) => {
-    if (!["reverse_evidence", "frida_inject"].includes(e.toolName))
-      return { block: true, reason: "仅开放当前任务的证据与 Frida 注入工具。" };
+    if (!AGENT_TOOLS.includes(e.toolName))
+      return { block: true, reason: "仅开放任务证据、Frida 注入、文件读写与命令执行工具。" };
   });
   const toolText = (value: unknown) => ({
     content: [{ type: "text" as const, text: JSON.stringify(value) }],
@@ -1818,7 +1864,7 @@ export function register(
     name: "frida_inject",
     label: "注入 Frida 脚本",
     description:
-      "Frida 观测运行中时，把 AI 编写的 Frida JavaScript 程序注入当前进程并取回 send() 回传的数据。action=inject 需要 script（最多 20000 字符），等待 waitMs 毫秒后返回已收集事件；action=events 读取新事件（可用 id 过滤）；action=unload 需要 id 卸载脚本；action=list 查看脚本。只能在 Frida 观测运行中调用；injection.available 为 false 时不能注入。",
+      "Frida 观测运行中（聊天框下方「Frida」开关已打开）时，把 AI 编写的 Frida JavaScript 程序注入当前进程并取回 send() 回传的数据。action=inject 需要 script（最多 20000 字符），等待 waitMs 毫秒后返回已收集事件；action=events 读取新事件（可用 id 过滤）；action=unload 需要 id 卸载脚本；action=list 查看脚本。injection.available 为 false（Frida 未运行或观测已结束）时不能注入。",
     parameters: Type.Object({
       action: Type.Optional(
         Type.Union(

@@ -57,7 +57,6 @@ const modal = $("#modal");
 let data,
   c,
   s,
-  tab = 0,
   metric = "size",
   busy = false,
   timer;
@@ -107,13 +106,12 @@ async function task(label, fn) {
     busy = false;
   }
 }
-function load(x, page = 0) {
+function load(x) {
   if (x.cancelled) return;
   if (c?.id !== x.record?.id) panelOpen = !narrow.matches;
   data = x;
   c = data.record;
   s = c?.sample;
-  tab = page;
   metric = "size";
   chat = c?.chat ?? [];
   model = activeModel();
@@ -131,7 +129,7 @@ function history() {
       .map(
         (h) => `
     <button data-act="history" data-id="${esc(h.id)}" class="case ${c?.id === h.id ? "on" : ""}">${icon("file")}
-    <div><strong>${esc(h.name)}</strong><small>${h.example ? "示例 · " : when(h.created) + " · "}${{ static: "静态完成", observing: "观测中", ended: "待生成报告", failed: "启动失败", complete: "已完成" }[h.phase]}${h.turns ? " · " + h.turns + " 条" : ""}</small></div></button>`,
+    <div><strong>${esc(h.name)}</strong><small>${h.example ? "示例 · " : when(h.created) + " · "}${{ static: "静态完成", observing: "观测中", ended: "待生成报告", failed: "启动失败", complete: "报告已生成" }[h.phase]}${h.turns ? " · " + h.turns + " 条" : ""}</small></div></button>`,
       )
       .join("") || `<p class="muted" style="padding:10px">${q ? "暂无匹配记录" : "暂无分析记录"}</p>`;
 }
@@ -170,31 +168,22 @@ function observationControls() {
   if (pendingReport())
     return `<section class="monitor">
     <div class="row"><b>${monitorTitle()}</b><span class="spacer"></span><small id="sample-count">${sampleText()}</small></div>
-    <p>${live() ? "操作程序后可在主对话中提问。停止观测默认保留程序运行。" : "已保留最后一次有效快照，可继续提问。报告尚未生成。"}</p>
+    <p>${live() ? "操作程序后可在主对话中提问。关闭「Frida」开关或点击下方按钮结束观测，默认保留程序运行。" : "已保留最后一次有效快照，可继续提问；也可以重新打开「Frida」开关再次运行程序继续观测。"}</p>
     ${live() ? '<label class="review"><input id="close-target" type="checkbox">同时结束本次启动的主进程（未保存内容会丢失）</label>' : ""}
     <button class="primary" data-act="finish">${icon("file")}${live() ? "停止并生成报告" : "生成报告"}</button>
     </section>`;
   const download = c.report
-    ? `<button class="outline preview" data-act="tab" data-i="2">${icon("file")}逆向报告</button><button class="icon" data-act="export" title="导出报告" aria-label="导出报告">${icon("download")}</button>`
+    ? `<button class="outline preview" data-act="jump" data-target="report-card">${icon("file")}逆向报告</button><button class="icon" data-act="export" title="导出报告" aria-label="导出报告">${icon("download")}</button>`
     : "";
-  if (c.phase === "complete")
-    return `<div class="row status-line"><span class="intro good">${icon("done")}Frida 观测完成</span><span class="spacer"></span>${download}</div>`;
   if (c.id !== data.active)
-    return `<div class="resume"><p>这是历史任务。重新选择原程序并核对文件后，才能启动 Frida。</p>
+    return `<div class="resume"><p>这是历史任务。重新选择原程序并核对文件后，可继续观测、查看报告或更新测试。</p>
       <div class="row"><button class="primary" data-act="resume">${icon("refresh")}恢复任务</button>${download}</div></div>`;
-  return `<div class="launch">
-    <div id="target" dir="ltr">${esc(s.path)}</div>
-    ${c.error ? `<p class="bad">启动失败 · ${esc(c.error)}</p>` : ""}
-    <div class="warning" id="warning">${icon("alert")}<span>在本机直接运行，无沙箱。程序可读写文件、联网并留下子进程。仅运行可信且获授权的程序。</span></div>
-    ${
-      model
-        ? `<label class="review"><input id="aiReview" type="checkbox">同时使用 Pi 研判并写入报告</label>
-      <div id="reviewOptions" hidden><input id="goal" maxlength="350" aria-label="分析目标" placeholder="留空沿用最近的分析问题">
-      <p>将目标和分析证据发送给 ${esc(modelName())}。</p></div>`
-        : ""
-    }
-    <div class="row"><button class="primary" data-act="confirm" aria-describedby="target warning" title="通过 Frida Spawn 启动，手动停止观测后生成报告">${icon("play")}${c.error ? "确认重试 Frida" : "确认运行并启动 Frida"}</button>${download || '<span class="mode">Spawn</span>'}</div>
-  </div>`;
+  if (c.phase === "complete")
+    return `<div class="row status-line"><span class="intro good">${icon("done")}报告已生成 · 任务仍可继续分析</span><span class="spacer"></span>${download}</div>
+      ${c.error ? `<p class="bad">上次启动失败：${esc(c.error)}</p>` : ""}
+      <p class="muted status-line">打开「Frida」开关可再次确认运行并在同一任务里继续观测；停止时会按最新记录重新生成报告并更新测试。</p>`;
+  if (c.error) return `<p class="bad">上次启动失败：${esc(c.error)}</p>`;
+  return "";
 }
 function render() {
   const editor = $("textarea");
@@ -205,12 +194,6 @@ function render() {
   history();
   $("#main").innerHTML = `${assistant()}
     <section id="inspector" aria-label="分析面板">
-      <nav class="steps" aria-label="分析阶段">
-        <button class="step" data-act="tab" data-i="0"><span>01 静态分析</span><small>${c ? "已完成" : "待选择"}</small></button>
-        <button class="step" data-act="tab" data-i="1" ${c ? "" : "disabled"}><span>02 Frida</span><small>${live() ? "观测中" : c?.phase === "ended" ? "待报告" : c?.dynamic ? (data.watch?.active ? "观察中" : "已完成") : c?.error ? "未完成" : "待观测"}</small></button>
-        <button class="step" data-act="tab" data-i="3" ${c ? "" : "disabled"}><span>03 测试与 DLL</span><small>${c?.tests ? "已生成 " + c.tests.results.length + " 项" : c?.dll?.ok ? "DLL 已生成" : testReadinessReason() === "" ? "待生成" : "待完成观测"}</small></button>
-        <button class="step" data-act="tab" data-i="4" ${c ? "" : "disabled"}><span>04 测试页面</span><small>${c?.tests ? (c.dll?.ok ? "可独立核对" : "可查看") : "待生成用例"}</small></button>
-      </nav>
       <div class="inspector-body">${sampleHeader()}${observationControls()}<div class="stack" id="result"></div></div>
     </section>`;
   syncPanels();
@@ -218,18 +201,16 @@ function render() {
   if (c) showChat();
   $("textarea").value = draft;
 }
-function openPanel(page) {
+function openPanel(target) {
   panelOpen = true;
   syncPanels();
-  if (page !== tab) {
-    tab = page;
-    showResult();
-  }
-  $(".inspector-body").scrollTop = 0;
+  const body = $(".inspector-body");
+  if (body) body.scrollTop = 0;
+  showResult(target);
 }
 function sections() {
   const total = s.sections.reduce((acc, v) => acc + v[metric], 0);
-  return `<section class="card"><div class="card-head">${icon("layers")}<h2>PE 区段</h2><span class="count">${s.sections.length}</span>
+  return `<section class="card" id="sections-card"><div class="card-head">${icon("layers")}<h2>PE 区段</h2><span class="count">${s.sections.length}</span>
     <span class="spacer"></span><div class="tabs">
     <button data-act="size" class="${metric === "size" ? "on" : ""}">文件大小</button><button data-act="virtual" class="${metric === "virtual" ? "on" : ""}">虚拟大小</button></div></div>
     <div class="band">${s.sections
@@ -274,13 +255,87 @@ function thinkingSelect() {
     : `<option value="off">${model ? "不支持" : "未连接"}</option>`;
   return `<label class="thinking" title="${esc(title)}"><span>思考强度</span><select id="thinking-level" aria-label="思考强度" ${enabled ? "" : "disabled"}>${options}</select></label>`;
 }
+function switchHtml(id, label, checked, disabled, title) {
+  return `<label class="switch" title="${esc(title)}"><input type="checkbox" id="${id}" role="switch" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}><span class="knob"></span><span class="switch-label">${esc(label)}</span></label>`;
+}
+function fridaSwitch() {
+  const on = live();
+  const canStart = !!c && c.id === data.active && ["static", "failed", "complete", "ended"].includes(c.phase);
+  const disabled = !on && !canStart;
+  const title = !c
+    ? "请先选择程序"
+    : on
+      ? "关闭：停止 Frida 观测并生成报告（默认保留程序运行）"
+      : c.id !== data.active
+        ? "历史任务需先恢复后才能启动 Frida"
+        : c.phase === "complete"
+          ? "重新打开：再次确认运行并启动 Frida，在同一任务里继续观测"
+          : c.phase === "ended"
+            ? "重新打开：再次确认运行并启动 Frida"
+            : "打开并确认后：用 Frida Spawn 在本机运行程序（无沙箱）";
+  return switchHtml("frida-switch", "Frida", on, disabled, title);
+}
+function fridaConfirm() {
+  if (!c || !s) return;
+  if (live()) return openPanel("dynamic-card");
+  if (c.id !== data.active) {
+    openPanel();
+    return toast("这是历史任务，请先点击「恢复任务」后再启动 Frida。");
+  }
+  if (!["static", "failed", "complete", "ended"].includes(c.phase)) return;
+  const previous = chat.findLast((t) => t.q && !t.action && !t.error)?.q ?? "";
+  const again = c.phase === "complete" || c.phase === "ended";
+  popup(
+    again || c.error ? "重新运行并启动 Frida？" : "在本机运行并启动 Frida？",
+    `<p class="target-path" dir="ltr">${esc(s.path)}</p>
+    ${c.error ? `<p class="bad">上次启动失败：${esc(c.error)}</p>` : ""}
+    ${
+      again
+        ? `<p class="muted">${
+            c.phase === "complete"
+              ? "将开始新的观测会话：停止时会按最新记录重新生成报告并更新测试结果；对话、功能文档、调用记录和注入数据保留。"
+              : "将开始新的观测会话，替换当前尚未生成报告的观测快照；对话、功能文档和调用记录保留。"
+          }</p>`
+        : ""
+    }
+    <div class="warning">${icon("alert")}<span>在本机直接运行，无沙箱。程序可读写文件、联网并留下子进程。仅运行可信且获授权的程序。</span></div>
+    ${
+      model
+        ? `<label class="review"><input id="fridaReview" type="checkbox">同时使用 Pi 研判并写入报告</label>
+      <div id="fridaReviewOptions" hidden><input id="fridaGoal" maxlength="350" aria-label="分析目标" placeholder="留空沿用最近的分析问题" value="${esc(previous.slice(0, 350))}">
+      <p>将目标和分析证据发送给 ${esc(modelName())}。</p></div>`
+        : ""
+    }`,
+    "确认运行并启动",
+    "frida-start",
+  );
+}
+async function toggleFrida(el) {
+  if (el.checked) {
+    el.checked = false;
+    fridaConfirm();
+    return;
+  }
+  if (!live()) {
+    el.checked = false;
+    return;
+  }
+  el.disabled = true;
+  const closeTarget = !!$("#close-target")?.checked;
+  await task("正在停止 Frida 并整理报告…", async () => {
+    const x = await api("finish", { id: c.id, confirm: true, closeTarget });
+    load(x);
+    toast("Frida 已停止，报告已生成；可随时重新打开开关继续观测。");
+  });
+  el.disabled = false;
+}
 function injectionCard() {
   const inj = c?.injections;
   if (!inj || (!inj.scripts?.length && !inj.events?.length)) return "";
   const scripts = inj.scripts || [];
   const events = (inj.events || []).slice(-30);
-  return `<section class="card inj-card"><div class="card-head">${icon("spark")}<h2>Frida 注入脚本</h2><span class="count">${scripts.length}</span><span class="spacer"></span><small class="record-mode">${live() ? "可注入" : "已封存"}</small></div>
-    <div class="text"><p>${live() ? "Frida 会话运行中：主聊天可以让 AI 编写 Frida 注入脚本并注入当前进程，动态获取函数调用等数据。" : "观测已结束，注入脚本已停止，以下为已回传的数据。"}</p></div>
+  return `<section class="card inj-card"><div class="card-head">${icon("spark")}<h2>Frida 注入脚本</h2><span class="count">${scripts.length}</span><span class="spacer"></span><small class="record-mode">${live() ? "自动可注入" : "已封存"}</small></div>
+    <div class="text"><p>${live() ? "Frida 运行中，注入已自动开启：主聊天可以让 AI 编写 Frida 注入脚本并注入当前进程，动态获取函数调用等数据。" : "观测已结束，注入脚本已停止，以下为已回传的数据。"}</p></div>
     <div class="scroll"><table><thead><tr><th>脚本</th><th>用途</th><th>注入采样</th><th>状态</th><th>回传</th></tr></thead><tbody>${scripts
       .map(
         (s) =>
@@ -298,7 +353,7 @@ function injectionCard() {
 function dynamic() {
   const d = c.dynamic,
     x = data.comparison;
-  let head = `<section class="card"><div class="card-head">${icon("pulse")}<h2>Frida 动态观测</h2><span class="spacer"></span>${c.phase === "complete" ? `<button class="outline" data-act="tab" data-i="4">${icon("check")}查看测试</button>` : ""}</div>`;
+  let head = `<section class="card" id="dynamic-card"><div class="card-head">${icon("pulse")}<h2>Frida 动态观测</h2><span class="spacer"></span>${c.phase === "complete" ? `<button class="outline" data-act="jump" data-target="tests-card">${icon("check")}查看测试</button>` : ""}</div>`;
   if (!d)
     return (
       head +
@@ -350,13 +405,13 @@ function watchPanel() {
   const note =
     "模块变化只说明采样时刻的列表差异（时间相关，待验证），不能证明函数被调用；功能观察与函数调用分开记录，不计入调用次数。";
   if (!rounds.length)
-    return `<section class="card watch-card"><div class="card-head">${icon("pulse")}<h2>功能观察</h2><span class="count">0</span></div>
+    return `<section class="card watch-card" id="watch-card"><div class="card-head">${icon("pulse")}<h2>功能观察</h2><span class="count">0</span></div>
       <div class="text"><p>没有功能目标。在对话里说出想研究的功能（例如“我要分析导出 PDF 功能”），工作台会立即取新快照作为基线，并持续比较相邻有效采样。</p><p class="muted">${note}</p></div></section>`;
   const active = w.active;
   const pending = w.pending;
   const auto = c.autoReview ?? w.autoReview ?? { enabled: false, requests: 0 };
   const latestAssessment = active?.assessments?.at(-1);
-  let html = `<section class="card watch-card"><div class="card-head">${icon("pulse")}<h2>功能观察</h2><span class="count">${rounds.length}</span><span class="spacer"></span><small class="record-mode">${esc(active ? "观察中" : pending ? "等待启动" : live() ? "等待下一个功能" : "已封存")}</small></div>`;
+  let html = `<section class="card watch-card" id="watch-card"><div class="card-head">${icon("pulse")}<h2>功能观察</h2><span class="count">${rounds.length}</span><span class="spacer"></span><small class="record-mode">${esc(active ? "观察中" : pending ? "等待启动" : live() ? "等待下一个功能" : "已封存")}</small></div>`;
   if (active) {
     const v = active.view;
     html += `<div class="text watch-now">
@@ -412,13 +467,14 @@ function watchPanel() {
   return html;
 }
 
-// ---------- 第三 / 第四阶段：测试用例、DLL 与独立测试页 ----------
+// ---------- 测试用例、DLL 与独立测试页 ----------
 function testReadinessReason() {
   if (!c) return "尚未选择程序。";
   if (c.phase === "failed") return "观测失败：" + (c.error || "动态观测未完成") + "。已停止测试。";
-  if (c.phase !== "complete")
-    return "任务尚未完成观测并生成报告。请先手动停止观测并生成报告，再从同一份记录生成测试用例。";
-  if (!c.dynamic?.first) return "缺少首次观测 D1，无法进入第三阶段。";
+  if (c.phase === "observing") return "Frida 正在观测中：停止观测并生成报告后，可按最新记录生成或核对测试用例。";
+  if (c.phase === "ended") return "尚未生成观测报告：请先在右侧生成报告，再从同一份记录生成测试用例。";
+  if (c.phase !== "complete") return "生成观测报告后才能生成测试用例。";
+  if (!c.dynamic?.first) return "缺少首次观测 D1，无法生成测试用例。";
   if (c.dynamic.sha !== s.sha) return "静态与动态记录的样本摘要不一致，拒绝出具测试结论。";
   return "";
 }
@@ -456,11 +512,11 @@ function reviewHtml(t) {
 function testsPanel() {
   const reason = testReadinessReason();
   if (reason)
-    return `<section class="card"><div class="card-head">${icon("check")}<h2>第三阶段 · 从观测记录生成测试用例</h2></div><div class="text"><p class="bad">${esc(reason)}</p><p>测试只读取同一份已完成的任务记录，不会重新启动目标程序。</p></div></section>`;
+    return `<section class="card" id="tests-card"><div class="card-head">${icon("check")}<h2>测试用例 · 从观测记录生成</h2></div><div class="text"><p class="bad">${esc(reason)}</p><p>测试只读取同一份观测记录，不会重新启动目标程序。</p></div></section>`;
   const t = c.tests,
     dll = c.dll;
   const canAI = !!model;
-  return `<section class="card"><div class="card-head">${icon("spark")}<h2>第三阶段 · 从观测记录生成测试用例</h2><span class="count">${t?.results?.length ?? 0}</span></div>
+  return `<section class="card" id="tests-card"><div class="card-head">${icon("spark")}<h2>测试用例 · 从观测记录生成</h2><span class="count">${t?.results?.length ?? 0}</span></div>
     <div class="text">
       <p>模型只提出候选数据，结果由本地独立核对器按固定规则计算：通过、有差异或证据不足。仅接受 architecture_match、image_match、module_presence、module_diff 四种检查类型与当前任务真实存在的证据编号；模型不能直接把判断标为通过。</p>
       <div class="record-actions">
@@ -469,7 +525,7 @@ function testsPanel() {
         ${t ? `<button class="outline" data-act="tests-run">${icon("refresh")}重新测试</button>` : ""}
       </div>
       ${t ? `<p class="muted">生成方式 ${esc(t.generator)} · 核对器 ${t.checker === "dll" ? "独立测试程序（TracePiChecks.dll）" : "本地核对器"} · ${esc(when(t.at))}${t.note ? " · " + esc(t.note) : ""}</p>` : ""}
-      ${t ? '<p class="muted">重新测试只读取同一份记录，不会重新启动 EXE；原始观测记录保持不变。</p>' : ""}
+      ${t ? '<p class="muted">重新测试只读取同一份记录，不会重新启动 EXE；原始观测记录保持不变。重新打开「Frida」开关再次观测并停止后，测试结果会按最新记录自动更新。</p>' : ""}
     </div>
     ${t ? `<div class="text test-results">${testResultsHtml(t)}</div>` : ""}
     </section>
@@ -519,12 +575,12 @@ function testPagePanel() {
   const mods = moduleRows();
   const diffs = mods.filter((m) => m.changed).length;
   const spawn = c.dynamic?.mode === "spawn";
-  return `<section class="card"><div class="card-head">${icon("check")}<h2>第四阶段 · 独立测试页</h2>${t ? `<span class="count">${t.results.length} 项</span>` : ""}<span class="spacer"></span>
+  return `<section class="card" id="testpage-card"><div class="card-head">${icon("check")}<h2>独立测试页</h2>${t ? `<span class="count">${t.results.length} 项</span>` : ""}<span class="spacer"></span>
       <button class="primary" data-act="open-test-page" ${reason ? "disabled" : ""}>${icon("play")}打开独立测试页</button>
       ${t ? `<button class="outline" data-act="tests-run">${icon("refresh")}重新测试</button>` : ""}</div>
     <div class="text">
       <p>顶部显示任务名与观测时间，中部为各项判断及证据，下方支持模块搜索与“仅看变化”筛选。独立测试页通过本地回环地址的只读结果流（WebSocket）接收本任务结果，校验页面来源与任务访问凭据；服务不接收脚本、进程操作或文件路径，也不需要模型密钥。</p>
-      ${reason ? `<p class="bad">${esc(reason)}</p>` : t ? "" : '<p class="muted">尚未生成测试用例：可先到“03 测试与 DLL”生成，测试页仍可查看模块列表。</p>'}
+      ${reason ? `<p class="bad">${esc(reason)}</p>` : t ? "" : '<p class="muted">尚未生成测试用例：可先在上方“测试用例”中生成，测试页仍可查看模块列表。</p>'}
       <p><b>${esc(s.name)}</b>${c.observedAt ? " · 观测时间 " + esc(new Date(c.observedAt).toLocaleString("zh-CN", { hour12: false })) : ""}</p>
     </div>
     ${t ? `<div class="text test-results">${testResultsHtml(t)}</div>` : ""}
@@ -577,27 +633,28 @@ function report() {
       html += "<p><strong>" + text.slice(2, -2) + "</strong></p>";
     else if (line && !line.startsWith("# ")) html += "<p>" + text + "</p>";
   }
-  return `<section class="card"><div class="card-head">${icon("file")}<h2>逆向分析报告</h2><span class="spacer"></span><button class="icon" data-act="copy" title="复制 Markdown">${icon("copy")}</button></div><div class="report">${html}</div></section>`;
+  return `<section class="card" id="report-card"><div class="card-head">${icon("file")}<h2>逆向分析报告</h2><span class="spacer"></span><button class="icon" data-act="copy" title="复制 Markdown">${icon("copy")}</button></div><div class="report">${html}</div></section>`;
 }
-function showResult() {
-  document.querySelectorAll('[data-act="tab"]').forEach((step) => {
-    step.setAttribute("aria-pressed", Number(step.dataset.i) === tab);
-  });
-  $("#result").innerHTML = !c
-    ? `<div class="unloaded">
+function inspectorContent() {
+  if (!c)
+    return `<div class="unloaded">
     <div class="fileico">${icon("binary")}</div><h2>等待选择程序</h2>
     <p>选择 EXE 后，这里会显示 PE 区段、导入表和文件信息。</p>
     <button class="outline" disabled>${icon("play")}启动 Frida</button>
-    <small>完成静态分析后可用</small></div>`
-    : tab === 0
-      ? sections() + imports() + watchPanel() + records(c, !!model)
-      : tab === 1
-        ? watchPanel() + records(c, !!model) + dynamic()
-        : tab === 2
-          ? report()
-          : tab === 3
-            ? testsPanel()
-            : testPagePanel();
+    <small>完成静态分析后可用</small></div>`;
+  const parts = [dynamic(), watchPanel(), records(c, !!model), sections(), imports()];
+  if (c.phase === "complete" || c.tests) parts.push(testsPanel(), testPagePanel());
+  if (c.report) parts.push(report());
+  return parts.join("");
+}
+function showResult(target) {
+  const result = $("#result");
+  if (!result) return;
+  result.innerHTML = inspectorContent();
+  if (typeof target === "string" && target) {
+    const el = document.getElementById(target);
+    if (el) el.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
 }
 function intro() {
   if (!c)
@@ -612,14 +669,25 @@ function intro() {
     : `样本为 <strong>${esc(s.arch)} ${esc(s.format)}</strong> 程序，包含 <strong>${s.sections.length}</strong> 个区段，从 <strong>${s.importTotal}</strong> 个库导入了 <strong>${s.importCount}</strong> 个符号。`;
   const hint = pendingReport()
     ? live()
-      ? "在聊天里描述操作和结果；连接模型后可让 AI 编写 Frida 注入脚本并注入当前进程，动态获取函数调用、入参、返回值等数据。"
+      ? "在聊天里描述操作和结果；Frida 运行中注入已自动开启，可让 AI 编写 Frida 注入脚本并注入当前进程，动态获取函数调用、入参、返回值等数据。"
       : "在聊天里描述操作和结果，功能文档与调用表会随对话更新。"
-    : c.error
+    : c.phase === "failed"
       ? "尚未生成报告，请检查右侧错误信息。"
-      : d
-        ? "快照只说明模块加载情况，无法确认具体函数是否已执行。"
-        : "可以先问我某个区段或依赖库的作用，再用 Frida 对照运行时加载的模块。";
-  return `<div class="summary"><div class="intro">${icon(pendingReport() ? "pulse" : c.error ? "alert" : "done")}${pendingReport() ? monitorTitle() : c.error ? "启动失败" : d ? "动态验证完成" : "静态分析完成"}</div>
+      : c.report
+        ? "报告已生成。任务不会锁定：重新打开「Frida」开关可继续观测，停止时会按最新记录更新报告与测试。"
+        : d
+          ? "快照只说明模块加载情况，无法确认具体函数是否已执行。"
+          : "可以先问我某个区段或依赖库的作用，再用 Frida 对照运行时加载的模块。";
+  const title = pendingReport()
+    ? monitorTitle()
+    : c.phase === "failed"
+      ? "启动失败"
+      : c.report
+        ? "报告已生成"
+        : d
+          ? "快照已保留"
+          : "静态分析完成";
+  return `<div class="summary"><div class="intro">${icon(pendingReport() ? "pulse" : c.phase === "failed" ? "alert" : "done")}${title}</div>
     <p>${text}</p><div class="note">${hint}</div></div><div id="chat"></div>`;
 }
 function assistant() {
@@ -631,7 +699,7 @@ function assistant() {
     <div class="compose">
     ${c ? `<div class="suggestions"><button data-act="deps">${icon("link")}分析依赖</button><button data-act="explain">${icon("layers")}解读区段</button><button data-act="advance">${pendingReport() ? "查看观测" : c.report ? "查看报告" : "继续验证"} ${icon("arrow")}</button></div>` : ""}
     <form><textarea maxlength="4000" data-case="${esc(c?.id)}" rows="2" aria-label="向 Pi 提问" placeholder="${pendingReport() ? (live() ? "描述操作或已脱敏日志，也可说「我要分析导出功能」开始观察…" : "描述刚才的操作、结果或已脱敏日志…") : c ? "输入问题，或说「查看报告」…" : "可以先写下问题，选择程序后再发送…"}"></textarea>
-    <div class="row"><button class="muted" type="button" data-act="settings">${esc(model ? modelName() : "本地问答 · 连接模型")}</button>${thinkingSelect()}<span class="spacer"></span><button class="primary send" type="submit" title="${c ? "发送" : "请先选择程序"}" aria-label="发送" ${c ? "" : "disabled"}>${icon("up")}</button></div></form>
+    <div class="row"><button class="muted" type="button" data-act="settings">${esc(model ? modelName() : "本地问答 · 连接模型")}</button>${fridaSwitch()}${thinkingSelect()}<span class="spacer"></span><button class="primary send" type="submit" title="${c ? "发送" : "请先选择程序"}" aria-label="发送" ${c ? "" : "disabled"}>${icon("up")}</button></div></form>
     </div>
   </section>`;
 }
@@ -668,8 +736,10 @@ function showChat() {
         (time
           ? "　" + new Date(time).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
           : "");
-      if (action === "run" || action === "resume")
-        action = c.dynamic ? "dynamic" : c.id === data.active ? "run" : "resume";
+      if (action === "run" || action === "resume") {
+        if (c.dynamic && c.phase !== "complete") action = "dynamic";
+        else if (action === "run" && c.id !== data.active) action = "resume";
+      }
       const button = labels[action]
         ? `<button class="chat-cta" data-act="chatstep" data-step="${action}">${labels[action]} ${icon("arrow")}</button>`
         : "";
@@ -854,12 +924,10 @@ function updateLive(result) {
     const summary = document.createElement("div");
     summary.innerHTML = intro();
     $(".summary")?.replaceWith(summary.firstElementChild);
-    if (tab === 0 || tab === 1) {
-      const body = $(".inspector-body");
-      const offset = body?.scrollTop || 0;
-      showResult();
-      if (body) body.scrollTop = offset;
-    }
+    const body = $(".inspector-body");
+    const offset = body?.scrollTop || 0;
+    showResult();
+    if (body) body.scrollTop = offset;
   }
 }
 async function pollObservation() {
@@ -872,7 +940,7 @@ async function pollObservation() {
     if (result.phase !== c.phase) {
       if (answering) return;
       const state = await api("state", { id });
-      if (!busy && c?.id === id && live()) load(state, tab);
+      if (!busy && c?.id === id && live()) load(state);
     } else updateLive(result);
   } catch {
     if (live() && c.id === id) {
@@ -911,19 +979,17 @@ async function ask(q) {
       c.features = result.features ?? c.features;
       c.calls = result.calls ?? c.calls;
       if (watchMoved) {
-        if (tab === 0 || tab === 1) {
-          const body = $(".inspector-body");
-          const offset = body?.scrollTop || 0;
-          showResult();
-          if (body) body.scrollTop = offset;
-        }
+        const body = $(".inspector-body");
+        const offset = body?.scrollTop || 0;
+        showResult();
+        if (body) body.scrollTop = offset;
       } else {
         const panel = $("#result .records");
         if (panel) panel.outerHTML = records(c, !!model);
       }
     }
-    const page = { static: 0, dynamic: 1, report: 2, watch: 1 }[result.action];
-    if (typeof page === "number" && !narrow.matches) openPanel(page);
+    const target = { static: "sections-card", dynamic: "dynamic-card", report: "report-card", watch: "watch-card" }[result.action];
+    if (target && !narrow.matches) openPanel(target);
     const entry = data.history.find((item) => item.id === c.id);
     if (entry) entry.turns = chat.length;
     history();
@@ -991,10 +1057,11 @@ async function setThinking(level) {
   }
 }
 document.addEventListener("change", (e) => {
-  if (e.target.id === "aiReview") $("#reviewOptions").hidden = !e.target.checked;
+  if (e.target.id === "fridaReview") $("#fridaReviewOptions").hidden = !e.target.checked;
   if (e.target.id === "mod-changes") applyModuleFilter();
   if (e.target.id === "autoReview") toggleAutoReview(e.target);
   if (e.target.id === "thinking-level") setThinking(e.target.value);
+  if (e.target.id === "frida-switch") void toggleFrida(e.target);
 });
 document.addEventListener("input", (e) => {
   if (e.target.id === "mod-search") applyModuleFilter();
@@ -1035,7 +1102,11 @@ document.addEventListener("click", async (e) => {
     return;
   }
   if (a === "tab" || a === "monitor") {
-    openPanel(a === "monitor" ? 1 : Number(b.dataset.i));
+    openPanel();
+    return;
+  }
+  if (a === "jump") {
+    openPanel(b.dataset.target);
     return;
   }
   if (busy) {
@@ -1045,8 +1116,13 @@ document.addEventListener("click", async (e) => {
   if (compactSidebar.matches && b.closest("aside") && a !== "search") document.body.classList.add("hide");
   if (a === "chatstep") {
     a = b.dataset.step;
-    if (["static", "dynamic", "report", "run", "watch"].includes(a)) {
-      openPanel({ static: 0, dynamic: 1, report: 2, run: 1, watch: 1 }[a]);
+    if (["static", "dynamic", "report", "watch"].includes(a)) {
+      openPanel({ static: "sections-card", dynamic: "dynamic-card", report: "report-card", watch: "watch-card" }[a]);
+      return;
+    }
+    if (a === "run") {
+      openPanel();
+      fridaConfirm();
       return;
     }
     if (a === "pick") a = "new";
@@ -1078,16 +1154,17 @@ document.addEventListener("click", async (e) => {
     const label = origin === "AI" ? "AI 正在根据观测记录生成候选测试用例…" : "正在生成测试用例…";
     await task(label, async () => {
       const x = await api("tests-generate", { id: c.id, origin, ...(origin === "AI" ? { model } : {}) });
-      load(x, 3);
+      load(x);
+      openPanel("tests-card");
       toast("测试用例已生成：" + (x.record.tests?.results.length ?? 0) + " 项。");
     });
     return;
   }
   if (a === "tests-run") {
-    const page = tab === 4 ? 4 : 3;
     await task("正在按同一份记录重新测试（不会重新启动程序）…", async () => {
       const x = await api("tests-run", { id: c.id });
-      load(x, page);
+      load(x);
+      openPanel(c.tests ? "tests-card" : "testpage-card");
       toast("已重新测试：只读取同一份记录，原始观测记录不变。");
     });
     return;
@@ -1096,11 +1173,12 @@ document.addEventListener("click", async (e) => {
     await task("正在编译托管类库与独立测试程序…", async () => {
       try {
         const x = await api("dll-build", { id: c.id });
-        load(x, 3);
+        load(x);
+        openPanel("tests-card");
         toast(x.record.tests?.consistentWithJs ? "测试 DLL 已生成，独立测试程序核对结果一致。" : "测试 DLL 已生成。");
       } catch (err) {
         try {
-          load(await api("state", { id: c.id }), 3);
+          load(await api("state", { id: c.id }));
         } catch {}
         throw err;
       }
@@ -1108,7 +1186,7 @@ document.addEventListener("click", async (e) => {
     return;
   }
   if (a === "open-test-page") {
-    if (!c || testReadinessReason()) return toast("任务完成观测后才能打开独立测试页。");
+    if (!c || testReadinessReason()) return toast(testReadinessReason() || "暂不能打开独立测试页。");
     const win = window.open("about:blank", "_blank");
     try {
       const res = await api("test-page", { id: c.id });
@@ -1134,7 +1212,7 @@ document.addEventListener("click", async (e) => {
     return;
   }
   if (a === "advance") {
-    if (pendingReport()) openPanel(1);
+    if (pendingReport()) openPanel("dynamic-card");
     else ask(c.report ? "查看报告" : "继续验证");
     return;
   }
@@ -1143,7 +1221,8 @@ document.addEventListener("click", async (e) => {
     b.disabled = true;
     await task("正在结束观测并整理报告…", async () => {
       const x = await api("finish", { id: c.id, confirm: true, closeTarget });
-      load(x, 2);
+      load(x);
+      openPanel("report-card");
       toast("观测已结束，报告已生成。");
     });
     b.disabled = false;
@@ -1172,28 +1251,26 @@ document.addEventListener("click", async (e) => {
     row.classList.add("focus");
     row.scrollIntoView({ block: "nearest" });
     b.classList.add("focus");
-  } else if (a === "confirm" && b.matches(".launch [data-act=confirm]")) {
-    if (!c || c.id !== data.active || c.phase === "complete") return;
-    const previous = chat.findLast((t) => t.q && !t.action && !t.error)?.q ?? "";
-    const review = $("#aiReview")?.checked
-      ? { model, goal: ($("#goal").value || previous).slice(0, 350) }
-      : {};
-    const label = b.innerHTML;
-    b.disabled = true;
-    b.textContent = "Frida 观测中…";
+  } else if (a === "frida-start") {
+    if (!c || c.id !== data.active || !["static", "failed", "complete", "ended"].includes(c.phase)) {
+      modal.close();
+      return;
+    }
+    const review = $("#fridaReview")?.checked ? { model, goal: ($("#fridaGoal").value || "").slice(0, 350) } : {};
+    const id = c.id;
+    const sha = s.sha;
+    modal.close();
     await task(review.model ? "Pi 正在核对静态证据，随后启动 Frida…" : "Frida 正在启动程序…", async () => {
-      const x = await api("observe", { id: c.id, sha: s.sha, confirm: true, ...review });
-      load(x, 1);
+      const x = await api("observe", { id, sha, confirm: true, ...review });
+      load(x);
       toast(
-        c.error
+        x.record.error
           ? "启动失败，请检查右侧提示。"
-          : live()
+          : x.record.phase === "observing"
             ? "Frida 已启动，可边操作边提问。"
             : "程序已退出，等待手动生成报告。",
       );
     });
-    b.disabled = false;
-    b.innerHTML = label;
   } else if (a === "export") {
     const link = document.createElement("a");
     link.href = "/report/" + encodeURIComponent(c.id) + ".md";
@@ -1233,10 +1310,11 @@ document.addEventListener("click", async (e) => {
     popup(
       "使用 TracePi",
       `<p><strong>1　静态分析</strong><br>点击「新建分析」选择本机 EXE（最大 128 MiB）。此阶段只读取文件。点击色块定位区段，展开导入库查看符号。</p>
-  <p><strong>2　动态验证</strong><br>在分析面板核对路径，确认程序可信后点击「确认运行并启动 Frida」。启动后可边操作程序边提问。点击「停止并生成报告」结束观测，默认保留程序运行。未知程序请在隔离虚拟机内分析。</p>
-  <p><strong>3　持续功能观察</strong><br>Frida 观测中，在聊天里说出想研究的功能，例如“我要分析导出 PDF 功能”。工作台立即取新快照作为基线，之后后台持续采样并把相邻快照的模块差异写入功能观察表（时间相关，待验证，不等于函数调用）。说“重点看打印相关的变化”可生成新版筛选规则，“再测一次导出 PDF”归档新一轮，“现在分析打印功能”切换目标，“这项操作完成了”结束当前时段并保留 Frida 会话。周期约 2 秒，与页面是否打开无关。</p>
-  <p><strong>4　测试与 DLL、测试页面</strong><br>手动完成观测后，在“03 测试与 DLL”从同一份记录生成测试用例（AI 提案或本地默认），结果分为通过、有差异、证据不足；还可把固定的比较规则编译为托管类库 TracePiChecks.dll 与独立测试程序。“04 测试页面”可打开只读独立测试页，支持模块搜索与“仅看变化”筛选。</p>
-  <p><strong>逆向报告</strong><br>手动停止后保存到项目 cases 目录，可预览或导出 Markdown，报告会附上功能观察与测试结果。</p><p>在中间连续提问，右侧可切换静态分析、Frida 观测、报告、测试与独立测试页。试试“查看依赖摘要”“继续验证”“下载报告”。模型设置支持 OpenAI 和 Anthropic 接口，未连接时使用本地规则。</p>`,
+  <p><strong>2　Frida 开关</strong><br>聊天框下方的「Frida」开关用于启动和停止观测。打开后核对程序路径并确认，即在本机直接运行程序并启动 Frida，无沙箱，仅运行可信且获授权的程序；再次关闭会停止观测并生成报告（默认保留程序运行）。任务不会锁定：生成报告后重新打开「Frida」开关可再次确认运行并在同一任务里继续观测，停止时会按最新记录重新生成报告并更新测试结果。</p>
+  <p><strong>3　Frida 注入</strong><br>Frida 运行期间注入自动开启：连接模型后，主聊天可以直接编写 Frida 脚本并通过 frida_inject 注入当前进程，动态获取函数调用、入参、返回值等数据。模型编写的脚本会在目标进程内执行，请先核对脚本内容；脚本错误不影响观测，观测结束后只能查看已回传的数据。</p>
+  <p><strong>4　持续功能观察</strong><br>Frida 观测中，在聊天里说出想研究的功能，例如“我要分析导出 PDF 功能”。工作台立即取新快照作为基线，之后后台持续采样并把相邻快照的模块差异写入功能观察表（时间相关，待验证，不等于函数调用）。说“重点看打印相关的变化”可生成新版筛选规则，“再测一次导出 PDF”归档新一轮，“现在分析打印功能”切换目标，“这项操作完成了”结束当前时段并保留 Frida 会话。周期约 2 秒，与页面是否打开无关。</p>
+  <p><strong>5　测试与 DLL、测试页面</strong><br>在右侧面板生成观测报告后，从同一份记录生成测试用例（AI 提案或本地默认），结果分为通过、有差异、证据不足；还可把固定的比较规则编译为托管类库 TracePiChecks.dll 与独立测试程序并打开只读独立测试页，支持模块搜索与“仅看变化”筛选。重新观测并停止后，测试结果会按最新记录自动更新。</p>
+  <p><strong>逆向报告</strong><br>停止观测后保存到项目 cases 目录，可预览或导出 Markdown，报告会附上功能观察、注入采集与测试结果。</p><p>在中间连续提问，右侧面板按顺序展示观测、功能观察、记录、静态信息、测试与报告。试试“查看依赖摘要”“继续验证”“下载报告”。模型设置支持 OpenAI 和 Anthropic 接口，未连接时使用本地规则。</p>`,
     );
 });
 try {

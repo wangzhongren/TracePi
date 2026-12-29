@@ -116,11 +116,11 @@ const phaseText: Record<string, string> = {
   static: "仅静态分析",
   observing: "观测中",
   ended: "观测已结束、待生成报告",
-  complete: "已完成",
+  complete: "报告已生成",
   failed: "观测失败",
 };
 
-// 进入第三阶段前的本地检查：任务完成、静态与动态文件摘要一致、D1 存在。
+// 进入第三阶段前的本地检查：已生成观测报告、静态与动态文件摘要一致、D1 存在。
 export function testReadiness(c: TestableCase | null | undefined): { ok: boolean; reason: string } {
   if (!c || typeof c !== "object" || !c.sample || !Array.isArray(c.sample.imports))
     return { ok: false, reason: "任务记录损坏或缺少静态记录，不能生成或运行测试。" };
@@ -129,7 +129,10 @@ export function testReadiness(c: TestableCase | null | undefined): { ok: boolean
   if (c.phase !== "complete")
     return {
       ok: false,
-      reason: "任务尚未完成（当前：" + (phaseText[String(c.phase)] ?? String(c.phase)) + "）。请先手动停止观测并生成报告。",
+      reason:
+        "任务尚未完成观测并生成报告（当前：" +
+        (phaseText[String(c.phase)] ?? String(c.phase)) +
+        "）。请先手动停止观测并生成报告，再从同一份记录生成测试用例。",
     };
   const d = c.dynamic;
   if (!d || !d.first || !Array.isArray(d.first.modules) || !d.first.arch)
@@ -622,7 +625,7 @@ export function testsMarkdown(c: TestableCase): string {
       t.at +
       (t.note ? "　·　" + md(t.note) : ""),
     "",
-    "测试只读取同一份已完成的任务记录，不会重新启动目标程序；原始观测记录保持不变。模型只提出候选用例数据，结果全部由本地核对器计算。",
+    "测试只读取同一份观测记录，不会重新启动目标程序；原始观测记录保持不变。模型只提出候选用例数据，结果全部由本地核对器计算。",
     "",
   ];
   if (!t.results.length) lines.push("没有可执行的测试用例。", "");

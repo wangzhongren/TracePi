@@ -110,7 +110,6 @@ export function nextStep(c, action, active) {
   if (!["pick", "static", "run", "dynamic", "report", "export"].includes(action)) return;
   if (["observing", "ended"].includes(c.phase) && action !== "static") return "dynamic";
   if (action === "dynamic" && !c.dynamic) action = "run";
-  if (action === "run" && c.phase === "complete") return "dynamic";
   if ((action === "report" || action === "export") && !c.report) action = "run";
   if (action === "run" && !active) return "resume";
   return action;
@@ -277,8 +276,11 @@ export function instruction(c, question, active) {
   let answer = help[action];
   if (action === "run") {
     answer =
-      (["report", "export"].includes(requested) ? "生成报告前需要先尝试动态验证。" : "静态分析已完成。") +
-      "下一步可用 Frida 对照运行架构和加载模块。请先核对样本并确认在本机运行。";
+      (["report", "export"].includes(requested)
+        ? "生成报告前需要先尝试动态验证。"
+        : c.phase === "complete" || c.phase === "ended"
+          ? "任务不会锁定，可以重新打开「Frida」开关再次确认运行，在同一任务里继续观测。"
+          : "静态分析已完成。") + "下一步可用 Frida 对照运行架构和加载模块。请先核对样本并确认在本机运行。";
   }
   return { action, a: answer };
 }
@@ -313,12 +315,11 @@ export function localReply(c, question) {
   let q = question.toLowerCase();
   const watched = watchAnswer(c, q);
   if (watched) return watched;
-  if (
-    c.dynamic?.interactive &&
-    c.dynamic.status === "running" &&
-    /动态(?:获取|拿|取|采集)|注入|hook|挂钩|插桩/.test(q)
-  )
-    return "Frida 正在运行，可以在主聊天中连接模型，让 AI 编写 Frida 注入脚本并注入当前进程，动态获取函数调用、入参、返回值等数据。注入的脚本通过 send() 回传数据，随后可在对话里读取或卸载。";
+  if (/动态(?:获取|拿|取|采集)|注入|hook|挂钩|插桩/.test(q)) {
+    if (c.dynamic?.interactive && c.dynamic.status === "running")
+      return "Frida 正在运行，注入已自动开启：可以在主聊天连接模型，让 AI 编写 Frida 注入脚本并注入当前进程，动态获取函数调用、入参、返回值等数据。注入的脚本通过 send() 回传数据，随后可在对话里读取或卸载。";
+    return "Frida 正在运行时才会开放注入：请打开聊天框下方的「Frida」开关并确认运行，启动后再让 AI 编写 Frida 注入脚本，动态获取函数调用、入参、返回值等数据。";
+  }
   if (c.dynamic?.interactive && /状态|还在|退出|变化|新增|减少|快照|模块列表|正在运行/.test(q)) {
     const d = c.dynamic;
     const status = {

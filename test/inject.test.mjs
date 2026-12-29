@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { root, demo, Workflow, evidence } from "../.pi/extensions/reverse.ts";
+import { root, demo, Workflow, evidence, AGENT_TOOLS } from "../.pi/extensions/reverse.ts";
 import { promptFor, localReply } from "../conversation.mjs";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/compat";
 import { ModelSettings } from "../models.mjs";
@@ -163,12 +163,17 @@ test("Frida injection lifecycle: chat hint, events, limits, evidence and report"
   assert.equal(fifth.id, "p6");
   await assert.rejects(flow.unloadScript(id, "p99"), /没有找到注入脚本/);
 
+  // 注入能力随 Frida 观测自动开放：无需开关，证据中仍为 available
+  assert.equal(evidence(flow.current).injection.available, true);
+  assert.equal(flow.current.injectionEnabled, undefined);
+
   // 手动停止后脚本随会话结束，报告与证据包含注入采集
   const done = await flow.finish(id, true);
   assert.equal(done.phase, "complete");
   assert.equal(done.injections.scripts.every((s) => !!s.removedAt), true);
   const ended = evidence(done);
   assert.equal(ended.injection.available, false);
+  assert.match(ended.injection.note, /观测已结束/);
   assert.match(done.report, /## Frida 注入采集/);
   assert.match(done.report, /捕获求和/);
   assert.match(done.report, /"call":"Sum"/);
@@ -185,6 +190,11 @@ test(
       const started = await flow.observe(c.id, c.sample.sha);
       assert.equal(started.phase, "observing", started.error);
       assert.match(started.chat.at(-1).a, /编写 Frida 注入脚本/);
+      // Frida 开关打开后注入自动开放，不需要单独的注入开关
+      assert.equal(started.injectionEnabled, undefined);
+      assert.equal(evidence(started).injection.available, true);
+      assert.match(evidence(started).injection.note, /注入已自动开启/);
+      assert.match(localReply(started, "来动态获取数据"), /注入已自动开启/);
       const script = `send({ probe: "ready", main: Process.mainModule.name, modules: Process.enumerateModules().length });
 setInterval(function () { send({ probe: "tick" }); }, 80);`;
       const injected = await flow.injectScript(c.id, { source: script, purpose: "自检回传", waitMs: 400 });
@@ -211,12 +221,38 @@ setInterval(function () { send({ probe: "tick" }); }, 80);`;
       const after = flow.current.injections.events.filter((e) => e.script === injected.id).length;
       assert.equal(after, before, "卸载后不应再收到该脚本的事件");
 
+      // 仍在运行的脚本在手动停止时随会话结束
+      const extra = await flow.injectScript(c.id, { source: "send({ probe: 'extra' });", purpose: "停止时卸载", waitMs: 0 });
+      assert.equal(extra.ok, true, extra.error);
       const done = await flow.finish(c.id, true);
       assert.equal(done.phase, "complete");
+      assert.ok(done.injections.scripts.every((s) => !!s.removedAt));
       assert.match(done.report, /## Frida 注入采集/);
       assert.match(done.report, /自检回传/);
       assert.match(done.report, /"probe": "ready"/);
       assert.equal(evidence(done).injection.available, false);
+      assert.match(evidence(done).injection.note, /观测已结束/);
+
+      // 任务不会锁定：生成报告后可重新打开 Frida 在同一任务里继续观测，采样编号接着之前的累计值
+      const previousSamples = done.dynamic.samples;
+      const again = await flow.observe(c.id, c.sample.sha);
+      assert.equal(again.phase, "observing", again.error);
+      assert.ok(again.dynamic.samples > previousSamples, `${again.dynamic.samples} 应大于 ${previousSamples}`);
+      assert.equal(again.report, undefined, "重新观测期间旧报告应清空，停止后按最新记录重新生成");
+      assert.ok(again.observedAt >= done.observedAt);
+      assert.equal(again.dynamic.first.main, c.sample.name);
+      assert.ok(again.injections?.scripts?.length, "之前的注入脚本记录保留");
+      assert.equal(evidence(again).injection.available, true);
+      const second = await flow.injectScript(c.id, { source: "send({ probe: 'second-round' });", purpose: "第二轮注入", waitMs: 100 });
+      assert.equal(second.ok, true, second.error);
+      assert.ok(Number(second.id.slice(1)) > Number(extra.id.slice(1)), "脚本编号继续递增");
+      const doneAgain = await flow.finish(c.id, true);
+      assert.equal(doneAgain.phase, "complete");
+      assert.match(doneAgain.report, /第二轮注入/);
+      assert.match(doneAgain.report, /"probe": "second-round"/);
+      assert.match(doneAgain.report, /自检回传/);
+      assert.equal(readFileSync(join(flow.dir, c.id, "report.md"), "utf8"), doneAgain.report);
+      assert.equal(evidence(doneAgain).injection.available, false);
     } finally {
       flow.disconnect();
     }
@@ -230,13 +266,19 @@ test(
     const flow = new Workflow(join(temp, "ai"));
     const pi = await createPi(flow, new ModelSettings(join(temp, "ai-settings")));
     try {
-      assert.deepEqual(pi.session.getActiveToolNames(), ["reverse_evidence", "frida_inject"]);
+      // 模型可用的工具：任务证据、Frida 注入、文件读写与 shell 命令执行
+      assert.deepEqual(pi.session.getActiveToolNames().slice().sort(), [...AGENT_TOOLS].sort());
+      for (const name of ["bash", "powershell", "read", "write", "edit", "grep", "find", "ls", "frida_inject", "reverse_evidence"])
+        assert.ok(AGENT_TOOLS.includes(name), name);
       const c = await flow.analyze(demo);
       // 静态阶段：证据不提供注入能力
       assert.equal(evidence(c).injection, undefined);
       const started = await flow.observe(c.id, c.sample.sha);
       assert.equal(started.phase, "observing", started.error);
       assert.match(started.chat.at(-1).a, /编写 Frida 注入脚本/);
+      const info = evidence(started).injection;
+      assert.equal(info.available, true);
+      assert.match(info.note, /frida_inject/);
       const model = pi.models.find((n) => n.startsWith("openai/"));
       assert.ok(model);
       let turns = 0,
@@ -297,13 +339,54 @@ test(
       assert.equal(flow.current.injections.scripts.length, 1);
       assert.equal(flow.current.injections.scripts[0].purpose, "离线探测");
       assert.ok(flow.current.injections.events.some((e) => e.data.includes("offline-probe")));
-      await flow.finish(c.id, true);
+      const done = await flow.finish(c.id, true);
+      assert.equal(evidence(done).injection.available, false);
     } finally {
       pi.session.dispose();
       flow.disconnect();
     }
   },
 );
+
+test("HTTP state and poll expose automatic injection once Frida is observing", async (t) => {
+  const dir = join(temp, "api-inject");
+  const instance = await start({ dir, sampleInterval: 0 });
+  const { origin, pi, server, flow } = instance;
+  t.after(() => {
+    server.close();
+    pi.session.dispose();
+  });
+  const html = await (await fetch(origin)).text();
+  const token = html.match(/name="local" content="([^"]+)"/)[1];
+  const headers = { "Content-Type": "application/json", Origin: origin, "X-TracePi": token };
+  const send = async (op, fields = {}) => {
+    const r = await fetch(origin + "/api", { method: "POST", headers, body: JSON.stringify({ op, ...fields }) });
+    const result = await r.json();
+    assert.ok(r.ok, result.error);
+    return result;
+  };
+  const id = randomUUID();
+  flow.current = makeCase(id, makeSample());
+  attachProbeObserver(flow);
+
+  const initial = await send("state", { id });
+  assert.equal(initial.record.injectionEnabled, undefined);
+  const info = evidence(initial.record).injection;
+  assert.equal(info.available, true);
+  assert.equal(info.tool, "frida_inject");
+  assert.ok(promptFor(initial.record, "来动态获取数据").includes("frida_inject"));
+  assert.match(localReply(initial.record, "来动态获取数据"), /注入已自动开启/);
+
+  const polled = await send("poll", { id });
+  assert.equal(polled.phase, "observing");
+  assert.equal(polled.injectionEnabled, undefined);
+  // 独立的注入开关接口已移除：Frida 开关打开即自动开放注入
+  await assert.rejects(send("injection", { id, enabled: true }), /未知操作/);
+  const injected = await flow.injectScript(id, { source: "send({ probe: 'api' });", purpose: "接口测试", waitMs: 0 });
+  assert.equal(injected.ok, true, injected.error);
+  const after = await send("poll", { id });
+  assert.ok(after.injections.scripts.some((s) => s.id === injected.id));
+});
 
 test("thinking level API stores the preference and passes it to the provider", async (t) => {
   const { createServer } = await import("node:http");

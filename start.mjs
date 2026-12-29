@@ -20,6 +20,7 @@ import {
   worker,
   compare,
   featureMarkdown,
+  AGENT_TOOLS,
 } from "./.pi/extensions/reverse.ts";
 import { ModelSettings } from "./models.mjs";
 import { recordTurn } from "./recorder.mjs";
@@ -82,7 +83,9 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
           return { messages: [...prior, ...(current < 0 ? [] : messages.slice(current))] };
         });
         pi.on("context_with_system", ({ messages }) => {
-          const clean = (s) => s.replace(/<cwd>[\s\S]*?<\/cwd>/g, "");
+          // 不把本机工作目录和技能文件位置发给模型（技能内容仍通过 /skill:reverse 注入）。
+          const clean = (s) =>
+            s.replace(/<cwd>[\s\S]*?<\/cwd>/g, "").replace(/<skills>[\s\S]*?<\/skills>/g, "");
           for (const m of messages)
             if (m.role === "system") {
               if (typeof m.content === "string") m.content = clean(m.content);
@@ -95,7 +98,7 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
       },
     ],
     systemPrompt:
-      "你是 TracePi 的 Windows 程序分析助手。仅根据当前任务提供的证据（静态分析、运行快照、功能观察、测试记录，以及你通过 frida_inject 注入脚本回传的事件）回答，证据不足时明确说明。使用中文纯文本，简明解释结论及其限制。",
+      "你是 TracePi 的 Windows 程序分析助手。你可以使用文件工具（read、grep、find、ls 查询文件，write、edit 创建或修改文件）和命令工具（bash、powershell）执行 shell 命令（包括运行脚本、删除文件等），也可以调用 reverse_evidence 获取当前任务的静态分析、运行快照、功能观察和测试记录，并在 Frida 运行期间通过 frida_inject 注入脚本回传运行时数据。只依据实际观测到的证据回答，推断需标注，证据不足时明确说明。使用中文纯文本，简明解释结论及其限制。",
   });
   await loader.reload();
   if (!loader.getSkills().skills.some((s) => s.name === "reverse")) throw Error("reverse Skill 加载失败");
@@ -104,13 +107,13 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
     settingsManager,
     resourceLoader: loader,
     sessionManager: SessionManager.inMemory(),
-    tools: ["reverse_evidence", "frida_inject"],
+    tools: [...AGENT_TOOLS],
     thinkingLevel: "off",
   });
   if (extensionsResult.errors.length) throw Error(extensionsResult.errors[0].error);
   await session.bindExtensions({});
-  if (session.getActiveToolNames().join() !== "reverse_evidence,frida_inject")
-    throw Error("Pi 工具权限检查失败");
+  const activeTools = session.getActiveToolNames().slice().sort().join();
+  if (activeTools !== [...AGENT_TOOLS].sort().join()) throw Error("Pi 工具权限检查失败");
   const available = session.modelRuntime.getAvailableSnapshot();
   const key = (m) => m.provider + "/" + m.id;
   const models = available.map(key);
@@ -157,7 +160,8 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
       await session.setModel(choice);
       session.setThinkingLevel(settings.data.thinking || "off");
       selected = c;
-      const timeout = setTimeout(() => void session.abort(), 90000);
+      // shell 命令与多步工具调用需要更长的整体时限。
+      const timeout = setTimeout(() => void session.abort(), 180000);
       try {
         await session.prompt(promptFor(c, question, mode));
         const last = session.messages.at(-1);
@@ -319,7 +323,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
           return { a: "无法开始观察：" + (e instanceof Error ? e.message : String(e)), source: "工作台" };
         }
       }
-      if (latest.phase === "static" || latest.phase === "failed") {
+      if (["static", "failed", "complete", "ended"].includes(latest.phase)) {
         if (intent.type === "retest")
           return { a: "Frida 尚未运行，无法重新测试。确认运行并启动 Frida 后再试。", source: "工作台" };
         try {
@@ -332,12 +336,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
           return { a: "无法记录观察目标：" + (e instanceof Error ? e.message : String(e)), source: "工作台" };
         }
       }
-      if (latest.phase === "ended")
-        return {
-          a: "Frida 观测已结束，无法开始新的功能观察。请先查看或生成报告；如需继续观察，请重新运行程序。",
-          source: "工作台",
-        };
-      return { a: "任务已完成，不能再开始功能观察。可以生成报告查看已有记录与测试。", source: "工作台" };
+      return { a: "Frida 正在观测中，可直接说出功能目标开始观察。", source: "工作台" };
     }
     if (intent.type === "focus") {
       const watch = activeWatch(latest);

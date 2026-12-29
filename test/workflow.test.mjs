@@ -91,8 +91,16 @@ test("real Frida stays active across multiple samples and only manual stop write
   assert.equal(readFileSync(join(flow.dir, c.id, "report.md"), "utf8"), r.report);
   assert.match(r.report, /\[D2\]/);
   assert.ok(!JSON.stringify(evidence(r)).includes(r.sample.sha));
-  await assert.rejects(flow.observe(c.id, c.sample.sha));
-  await assert.rejects(flow.finish(c.id));
+  await assert.rejects(flow.finish(c.id), /没有等待结束的观测/);
+  // 任务不会锁定：生成报告后可重新打开 Frida 在同一任务里继续观测
+  const again = await flow.observe(c.id, c.sample.sha);
+  assert.equal(again.phase, "observing", again.error);
+  assert.ok(again.dynamic.samples > r.dynamic.samples);
+  assert.equal(again.report, undefined);
+  const r2 = await flow.finish(c.id, true);
+  assert.equal(r2.phase, "complete");
+  assert.match(r2.report, /\[D2\]/);
+  assert.equal(r2.dynamic.mode, "spawn");
 });
 
 test("target exit leaves an unfinished session until the user requests a report", async (t) => {
@@ -162,7 +170,10 @@ test("real Pi session, skill expansion and tool round trip with an offline model
   const c = await flow.analyze(demo);
   const pi = await createPi(flow);
   try {
-    assert.deepEqual(pi.session.getActiveToolNames(), ["reverse_evidence", "frida_inject"]);
+    assert.deepEqual(
+      pi.session.getActiveToolNames().slice().sort(),
+      ["bash", "edit", "find", "frida_inject", "grep", "ls", "powershell", "read", "reverse_evidence", "write"],
+    );
     const model = pi.models.find((n) => n.startsWith("openai/"));
     assert.ok(model);
     let turns = 0,
@@ -251,4 +262,60 @@ test("localhost checks, direct download, confirmation and saved bytes", async (t
   assert.equal(file.status, 200);
   assert.match(file.headers.get("Content-Disposition"), /^attachment;/);
   assert.equal(await file.text(), readFileSync(join(flow.dir, c.id, "report.md"), "utf8"));
+});
+
+test("Pi agent exposes shell and file tools: write, read and powershell round trip", async () => {
+  const flow = new Workflow(join(temp, "tools"));
+  const pi = await createPi(flow);
+  try {
+    const c = await flow.analyze(demo);
+    const model = pi.models.find((n) => n.startsWith("openai/"));
+    assert.ok(model);
+    const file = join(temp, "tools-probe.txt");
+    const calls = [
+      { name: "write", arguments: { path: file, content: "alpha\nbeta\n" } },
+      { name: "read", arguments: { path: file } },
+      { name: "powershell", arguments: { command: "Write-Output 'shell-ok'" } },
+    ];
+    let turns = 0;
+    const seen = [];
+    pi.session.modelRuntime.streamSimple = (m, context) => {
+      const stream = createAssistantMessageEventStream();
+      turns++;
+      const results = context.messages.filter((i) => i.role === "toolResult");
+      if (results.length) seen.push(JSON.stringify(results.at(-1)));
+      const next = calls[turns - 1];
+      const message = {
+        role: "assistant",
+        api: m.api,
+        provider: m.provider,
+        model: m.id,
+        timestamp: Date.now(),
+        stopReason: next ? "toolUse" : "stop",
+        usage: {
+          input: 1,
+          output: 1,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 2,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        content: next
+          ? [{ type: "toolCall", id: "call_" + turns, name: next.name, arguments: next.arguments }]
+          : [{ type: "text", text: "tools-ok" }],
+      };
+      stream.push({ type: "start", partial: message });
+      stream.push({ type: "done", reason: message.stopReason, message });
+      stream.end();
+      return stream;
+    };
+    const answer = await pi.ask(c, "写文件并执行 shell", model);
+    assert.equal(answer, "tools-ok");
+    assert.equal(turns, 4, "write → read → powershell → 最终回答");
+    assert.equal(readFileSync(file, "utf8"), "alpha\nbeta\n");
+    assert.ok(seen.some((t) => t.includes("alpha")), "read 工具结果应回传给模型");
+    assert.ok(seen.some((t) => t.includes("shell-ok")), "powershell 工具结果应回传给模型");
+  } finally {
+    pi.session.dispose();
+  }
 });

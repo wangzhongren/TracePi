@@ -332,6 +332,45 @@ test("structured record omits paths, digests and PIDs; local generation, re-test
   assert.equal(stored.tests.results.length, 4);
 });
 
+test("re-observing a reported task recalculates existing tests and regenerates the report from the latest record", async () => {
+  const c = makeCompleteCase(makeSample());
+  const { flow, done } = await saveCompleteCase(join(temp, "reobserve"), c);
+  const generated = await flow.generateTests(done.id, { origin: "local" });
+  assert.deepEqual(
+    generated.run.results.map((r) => r.status),
+    ["pass", "pass", "diff", "diff"],
+  );
+  // 再次观测结束：新快照的映像大小不同、两次快照的模块集合变为一致
+  const latest = {
+    ...flow.current,
+    phase: "ended",
+    dynamic: {
+      ...flow.current.dynamic,
+      samples: flow.current.dynamic.samples + 3,
+      status: "exited",
+      first: shot(["Demo.exe", "ntdll.dll", "USER32.dll"], "x64", 131072),
+      last: shot(["Demo.exe", "ntdll.dll", "USER32.dll"]),
+    },
+  };
+  flow.current = latest;
+  const again = await flow.finish(latest.id);
+  assert.equal(again.phase, "complete");
+  // 已有测试用例按最新记录自动重新核对：image_match 与 module_diff 的结果随之变化
+  assert.deepEqual(
+    again.tests.results.map((r) => r.status),
+    ["pass", "diff", "diff", "pass"],
+  );
+  assert.match(again.tests.results[1].actual, /131072/);
+  assert.match(again.report, /131072/);
+  assert.match(again.report, /两次快照的模块集合一致/);
+  assert.equal(readFileSync(join(flow.dir, c.id, "report.md"), "utf8"), again.report);
+  const stored = JSON.parse(readFileSync(join(flow.dir, c.id, "case.json"), "utf8"));
+  assert.deepEqual(
+    stored.tests.results.map((r) => r.status),
+    ["pass", "diff", "diff", "pass"],
+  );
+});
+
 test("stale AI candidate responses are discarded when a newer request supersedes them", async () => {
   const { flow, done } = await saveCompleteCase(join(temp, "stale"), makeCompleteCase());
   const proposals = [{ title: "架构一致", kind: "architecture_match", evidence: ["S1", "D1"] }];
