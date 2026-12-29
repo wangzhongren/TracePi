@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { join } from "node:path";
-import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { ModelSettings, endpoint } from "../models.mjs";
 import { root, demo } from "../.pi/extensions/reverse.ts";
 mkdirSync(join(root, ".local"), { recursive: true });
@@ -440,4 +440,122 @@ test("chat asks stream tokens incrementally and remove the output token cap", as
   assert.equal(errors.at(-1).type, "error");
   assert.match(errors.at(-1).error, /认证失败/);
   assert.ok(!JSON.stringify(errors).includes(fake));
+});
+
+test("Pi auto-compacts the native session context and persists the summary", async (t) => {
+  const bodies = [];
+  const normalReplies = ["第一轮回答" + "x".repeat(100000), "第二轮回答", "第四轮回答", "第三轮回答"];
+  let normalCount = 0;
+  const gateway = createServer(async (req, res) => {
+    let raw = "";
+    for await (const b of req) raw += b;
+    const body = JSON.parse(raw);
+    bodies.push(body);
+    const serialized = JSON.stringify(body.messages ?? []);
+    const summaryRequest = serialized.includes("# Conversation");
+    const normalIndex = summaryRequest ? -1 : normalCount++;
+    const text = summaryRequest ? "压缩摘要-COMPACT-OK" : normalReplies[normalIndex] ?? "后续回答";
+    // 第一轮上报超大上下文占用以触发 Pi 的阈值自动压缩；其余请求保持正常占用。
+    const inputTokens = !summaryRequest && normalIndex === 0 ? 150000 : 100;
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    const send = (event) => res.write("event: " + event.type + "\ndata: " + JSON.stringify(event) + "\n\n");
+    send({
+      type: "message_start",
+      message: {
+        id: "msg_" + bodies.length,
+        type: "message",
+        role: "assistant",
+        model: body.model,
+        content: [],
+        stop_reason: null,
+        usage: { input_tokens: inputTokens, output_tokens: 0 },
+      },
+    });
+    send({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+    send({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
+    send({ type: "content_block_stop", index: 0 });
+    send({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } });
+    send({ type: "message_stop" });
+    res.end();
+  });
+  await new Promise((ok) => gateway.listen(0, "127.0.0.1", ok));
+  t.after(() => gateway.close());
+  const baseUrl = "http://127.0.0.1:" + gateway.address().port + "/v1";
+  const folder = join(dir, "compact");
+  const instance = await start({ dir: folder });
+  let firstClosed = false;
+  t.after(() => {
+    if (!firstClosed) {
+      instance.server.close();
+      instance.pi.session.dispose();
+    }
+  });
+  assert.equal(instance.pi.session.autoCompactionEnabled, true);
+  const { origin, pi } = instance;
+  const html = await (await fetch(origin)).text();
+  const token = html.match(/name="local" content="([^"]+)"/)[1];
+  const headers = { "Content-Type": "application/json", Origin: origin, "X-TracePi": token };
+  const post = async (op, fields = {}) => {
+    const r = await fetch(origin + "/api", { method: "POST", headers, body: JSON.stringify({ op, ...fields }) });
+    const result = await r.json();
+    assert.ok(r.ok, result.error);
+    return result;
+  };
+  const { record } = await post("demo");
+  const saved = await post("settings", { config: { kind: "anthropic", key: fake, name: "compact-model", baseUrl } });
+  const first = await post("ask", { id: record.id, model: saved.active, question: "第一轮问题" });
+  assert.match(first.answer, /^第一轮回答/);
+  assert.ok(
+    bodies.some((b) => JSON.stringify(b.messages).includes("# Conversation")),
+    "阈值到达后应发起摘要请求",
+  );
+  const summaryBody = JSON.stringify(bodies.at(-1).messages);
+  assert.doesNotMatch(summaryBody, /skill\.md/i, "摘要请求不应带本地技能文件路径");
+  assert.doesNotMatch(summaryBody, /tracepi-notes/);
+  await new Promise((ok) => setTimeout(ok, 20));
+  const entries = pi.session.sessionManager.getEntries();
+  assert.ok(entries.some((e) => e.type === "compaction" && e.summary.includes("压缩摘要-COMPACT-OK")));
+  const sessionFile = join(folder, ".settings", "pi-sessions", record.id + "-analysis.jsonl");
+  const savedSession = readFileSync(sessionFile, "utf8");
+  assert.match(savedSession, /"type":"compaction"/);
+  assert.match(savedSession, /压缩摘要-COMPACT-OK/);
+  const second = await post("ask", { id: record.id, model: saved.active, question: "第二轮问题" });
+  assert.equal(second.answer, "第二轮回答");
+  const lastRequest = JSON.stringify(bodies.at(-1).messages);
+  assert.match(lastRequest, /压缩摘要-COMPACT-OK/);
+  assert.match(lastRequest, /第二轮问题/);
+  assert.doesNotMatch(lastRequest, /第一轮问题/);
+  // 重启工作台后从持久化的 Pi 会话文件恢复，压缩摘要仍然生效。
+  firstClosed = true;
+  instance.server.close();
+  instance.pi.session.dispose();
+  const restarted = await start({ dir: folder });
+  t.after(() => {
+    restarted.server.close();
+    restarted.pi.session.dispose();
+  });
+  const html2 = await (await fetch(restarted.origin)).text();
+  const token2 = html2.match(/name="local" content="([^"]+)"/)[1];
+  const call = async (op, fields = {}) => {
+    const r = await fetch(restarted.origin + "/api", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: restarted.origin, "X-TracePi": token2 },
+      body: JSON.stringify({ op, ...fields }),
+    });
+    const result = await r.json();
+    assert.ok(r.ok, result.error);
+    return result;
+  };
+  const fourth = await call("ask", { id: record.id, model: saved.active, question: "重启后问题" });
+  assert.equal(fourth.answer, "第四轮回答");
+  const restartedRequest = JSON.stringify(bodies.at(-1).messages);
+  assert.match(restartedRequest, /压缩摘要-COMPACT-OK/);
+  assert.match(restartedRequest, /重启后问题/);
+  await call("clear", { id: record.id, assistant: "analysis" });
+  assert.equal(existsSync(sessionFile), false);
+  const third = await call("ask", { id: record.id, model: saved.active, question: "第三轮问题" });
+  assert.equal(third.answer, "第三轮回答");
+  assert.doesNotMatch(JSON.stringify(bodies.at(-1).messages), /压缩摘要-COMPACT-OK|第二轮问题|第一轮问题/);
+  const cleared = await call("state", { id: record.id });
+  assert.equal(cleared.record.chat.length, 1);
 });

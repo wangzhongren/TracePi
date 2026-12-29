@@ -2,8 +2,8 @@ import { compare, evidence } from "./.pi/extensions/reverse.ts";
 import { recordingPrompt } from "./recorder.mjs";
 import { ruleView, watchSummary, watchBrief } from "./watch.ts";
 
-// The case file is authoritative. Reconstruct plain dialogue, never replay tool calls,
-// tool outputs or provider-specific reasoning from an earlier sample or model.
+// 旧会话迁移与测试辅助：把 case.json 里的问答重建为纯文本对话。
+// 日常模型上下文由每个任务/助手独立的 Pi 会话文件维护，不再依赖这里的裁剪逻辑。
 export function dialogue(c, model, assistant = "analysis") {
   const messages = [];
   const inject = assistant === "inject";

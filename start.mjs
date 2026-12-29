@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, unlinkSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -42,11 +42,48 @@ import { openPanel as launchPanelWindow, openMainWindow as launchMainWindow } fr
 
 export async function createPi(flow, settings = new ModelSettings(join(root, ".local"))) {
   let selected, suggestion;
-  let prior = [];
+  const sessionDir = join(dirname(settings.path), "pi-sessions");
+  // 自定义接口为了不设固定输出上限声明了 1,000,000 上下文；为让 Pi 自动压缩真正触发，
+  // 通过模型覆盖把触发阈值设为约 100k tokens，保留默认的近期上下文预算。
+  const CUSTOM_CONTEXT_WINDOW = 1_000_000;
+  const CUSTOM_COMPACT_AT_TOKENS = 100_000;
+  const customCompactionOverrides = () => {
+    const overrides = {};
+    for (const kind of ["openai", "anthropic"]) {
+      const name = settings.data.profiles?.[kind]?.name;
+      if (name) overrides["tracepi-" + kind + "/" + name] = { reserveTokens: CUSTOM_CONTEXT_WINDOW - CUSTOM_COMPACT_AT_TOKENS };
+    }
+    return overrides;
+  };
   const settingsManager = SettingsManager.inMemory({
     retry: { enabled: false },
-    compaction: { enabled: false },
+    compaction: {
+      enabled: true,
+      reserveTokens: 16384,
+      keepRecentTokens: 20000,
+      modelOverrides: customCompactionOverrides(),
+    },
   });
+  // 发给模型和自动压缩摘要前统一清理本地技能路径与内部记录标记。
+  const cleanContextMessage = (message) => {
+    if (!Array.isArray(message.content)) return;
+    if (message.role === "user") {
+      for (const part of message.content)
+        if (part.type === "text")
+          part.text = part.text.replace(
+            /^<skill name="(reverse|inject)" location="[^"]+">\nReferences are relative to [^\n]+\n/,
+            '<skill name="$1">\n',
+          );
+    } else if (message.role === "assistant") {
+      // <tracepi-notes> is internal recording metadata stripped from the saved answer; never replay it.
+      for (const part of message.content) {
+        if (part.type !== "text") continue;
+        const at = part.text.indexOf("<tracepi-notes>");
+        if (at >= 0)
+          part.text = part.text.slice(0, at).replace(/\s*```(?:json)?\s*$/i, "").trim() || "已处理本轮信息。";
+      }
+    }
+  };
   const loader = new DefaultResourceLoader({
     cwd: root,
     agentDir: getAgentDir(),
@@ -71,19 +108,18 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
         pi.on("context", ({ messages }) => {
           // The SDK adds a local filesystem path when expanding a skill.
           // Send the skill instructions without workspace details.
-          for (const message of messages) {
-            if (message.role !== "user" || !Array.isArray(message.content)) continue;
-            for (const part of message.content)
-              if (part.type === "text")
-                part.text = part.text.replace(
-                  /^<skill name="(reverse|inject)" location="[^"]+">\nReferences are relative to [^\n]+\n/,
-                  '<skill name="$1">\n',
-                );
-          }
-          // Pi also rebuilds the transcript from SessionManager. Only the current
-          // user turn and its tool results belong after the explicit case history.
-          const current = messages.findLastIndex((m) => m.role === "user");
-          return { messages: [...prior, ...(current < 0 ? [] : messages.slice(current))] };
+          for (const message of messages) cleanContextMessage(message);
+          return { messages };
+        });
+        pi.on("session_before_compact", ({ preparation }) => {
+          // 自动压缩摘要不经过 context 钩子，摘要前同样清理本地技能路径和内部记录标记。
+          for (const key of ["messagesToSummarize", "turnPrefixMessages"])
+            if (Array.isArray(preparation[key]))
+              preparation[key] = preparation[key].map((message) => {
+                const copy = structuredClone(message);
+                cleanContextMessage(copy);
+                return copy;
+              });
         });
         pi.on("context_with_system", ({ messages }) => {
           // 不把本机工作目录和技能文件位置发给模型（技能内容仍通过 /skill:reverse 注入）。
@@ -111,7 +147,7 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
     cwd: root,
     settingsManager,
     resourceLoader: loader,
-    sessionManager: SessionManager.inMemory(),
+    sessionManager: SessionManager.create(root, sessionDir),
     tools: [...AGENT_TOOLS],
     thinkingLevel: DEFAULT_THINKING,
   });
@@ -123,10 +159,32 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
   const key = (m) => m.provider + "/" + m.id;
   const models = available.map(key);
   const preferred = session.model && models.includes(key(session.model)) ? key(session.model) : models[0];
+  // 每个任务的分析助手和注入助手各自使用一个 Pi 会话文件：上下文与自动压缩完全由 Pi 维护。
+  // 切换任务、助手或非对话请求时切换到对应会话文件；非对话请求使用临时会话，不污染对话历史。
+  let activeConversation = "";
+  const safeId = (id) => String(id).replace(/[^a-zA-Z0-9-]/g, "_");
+  const conversationKey = (caseId, kind) => safeId(caseId) + ":" + kind;
+  const conversationFile = (caseId, kind) => join(sessionDir, safeId(caseId) + "-" + kind + ".jsonl");
+  const switchSession = (file) => {
+    session.agent.reset();
+    session.sessionManager.setSessionFile(file);
+    session.refreshContext();
+  };
+  const clearConversation = (caseId, assistant) => {
+    const kinds = assistant === "inject" ? ["inject"] : assistant === "analysis" ? ["analysis"] : ["analysis", "inject"];
+    for (const kind of kinds) {
+      const file = conversationFile(caseId, kind);
+      try {
+        if (existsSync(file)) unlinkSync(file);
+      } catch {}
+      if (activeConversation === conversationKey(caseId, kind)) activeConversation = "";
+    }
+  };
   return {
     models,
     preferred,
     session,
+    clearConversation,
     get suggestion() {
       return suggestion;
     },
@@ -151,71 +209,98 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
         : available.find((m) => key(m) === active);
       return model ? clampThinkingLevel(model, typeof level === "string" ? level : "off") : "off";
     },
-    // mode: "chat" (default) keeps dialogue history and recording instructions;
-    // "rule" / "tests" / "assess" are task-directed data requests without history.
+    // mode: "chat" (default) keeps Pi's native session context and recording instructions;
+    // "rule" / "tests" / "assess" / "package" are one-off task-directed data requests without history.
     async ask(c, question, model, mode = "chat", onEvent, meta, images, assistant = "analysis") {
       suggestion = undefined;
-      const custom = model.startsWith("custom:")
-        ? await settings.install(session.modelRuntime, model.slice(7), (settings.data.thinking || DEFAULT_THINKING) !== "off")
-        : null;
-      const choice = custom?.choice ?? available.find((m) => key(m) === model);
-      if (!choice) throw Error("请在模型设置中配置可用的服务。");
-      session.agent.reset();
-      prior = mode === "chat" ? dialogue(c, choice, assistant) : [];
-      await session.setModel(choice);
-      session.setThinkingLevel(settings.data.thinking || DEFAULT_THINKING);
-      selected = c;
-      // 流式事件：把模型输出的增量实时交给调用方；看门狗在每次事件时重置，长回答不会因总时长被中断。
-      // 思考内容即使不流式也要收集到 meta.thinking，随对话保存供页面折叠查看。
-      let thinkingText = "";
-      let timeout;
-      const arm = () => {
-        clearTimeout(timeout);
-        timeout = setTimeout(() => void session.abort(), 180000);
-      };
-      const unsubscribe = session.subscribe((event) => {
-        arm();
-        if (mode !== "chat") return;
-        try {
-          if (event.type === "message_start") {
-            if (onEvent && event.message?.role === "assistant") onEvent({ type: "message_start" });
-          } else if (event.type === "message_update") {
-            const inner = event.assistantMessageEvent;
-            if (inner?.type === "thinking_delta" && inner.delta) {
-              thinkingText += inner.delta;
-              if (onEvent) onEvent({ type: "thinking", delta: inner.delta });
-            } else if (onEvent && inner?.type === "text_delta" && inner.delta) {
-              onEvent({ type: "text", delta: inner.delta });
-            }
-          } else if (onEvent && event.type === "tool_execution_start") {
-            onEvent({ type: "tool_start", name: event.toolName });
-          } else if (onEvent && event.type === "tool_execution_end") {
-            onEvent({ type: "tool_end", name: event.toolName, isError: !!event.isError });
-          }
-        } catch {}
-      });
-      arm();
+      const kind = assistant === "inject" ? "inject" : "analysis";
+      let custom = null;
+      let scratchFile = "";
       try {
-        await session.prompt(
-          promptFor(c, question, mode, assistant),
-          Array.isArray(images) && images.length ? { images } : undefined,
-        );
-        const last = session.messages.at(-1);
-        if (last?.role !== "assistant" || last.stopReason === "error" || last.stopReason === "aborted")
-          throw Error("模型请求失败或超时，请检查 Pi 的模型连接。");
-        const answer = session.getLastAssistantText();
-        if (!answer) throw Error("没有收到模型回答。");
-        if (meta) meta.thinking = thinkingText;
-        return custom ? custom.redact(answer) : answer;
-      } catch {
-        throw Error(custom?.failure() ?? "模型请求失败或超时，请检查 Pi 的模型连接。");
+        custom = model.startsWith("custom:")
+          ? await settings.install(session.modelRuntime, model.slice(7), (settings.data.thinking || DEFAULT_THINKING) !== "off")
+          : null;
+        const choice = custom?.choice ?? available.find((m) => key(m) === model);
+        if (!choice) throw Error("请在模型设置中配置可用的服务。");
+        if (mode === "chat") {
+          const convKey = conversationKey(c.id, kind);
+          if (activeConversation !== convKey) {
+            const file = conversationFile(c.id, kind);
+            const fresh = !existsSync(file);
+            switchSession(file);
+            if (fresh) {
+              // 升级前已有任务只在首次使用时把 case.json 里的旧对话导入新 Pi 会话，之后完全由 Pi 维护上下文。
+              for (const message of dialogue(c, choice, kind)) session.sessionManager.appendMessage(message);
+              session.refreshContext();
+            }
+            activeConversation = convKey;
+          }
+        } else {
+          scratchFile = join(sessionDir, "scratch-" + randomUUID() + ".jsonl");
+          switchSession(scratchFile);
+          activeConversation = "";
+        }
+        await session.setModel(choice);
+        session.setThinkingLevel(settings.data.thinking || DEFAULT_THINKING);
+        const compaction = settingsManager.settings.compaction;
+        if (compaction) compaction.modelOverrides = customCompactionOverrides();
+        selected = c;
+        // 流式事件：把模型输出的增量实时交给调用方；看门狗在每次事件时重置，长回答不会因总时长被中断。
+        // 思考内容即使不流式也要收集到 meta.thinking，随对话保存供页面折叠查看。
+        let thinkingText = "";
+        let timeout;
+        const arm = () => {
+          clearTimeout(timeout);
+          timeout = setTimeout(() => void session.abort(), 180000);
+        };
+        const unsubscribe = session.subscribe((event) => {
+          arm();
+          if (mode !== "chat") return;
+          try {
+            if (event.type === "message_start") {
+              if (onEvent && event.message?.role === "assistant") onEvent({ type: "message_start" });
+            } else if (event.type === "message_update") {
+              const inner = event.assistantMessageEvent;
+              if (inner?.type === "thinking_delta" && inner.delta) {
+                thinkingText += inner.delta;
+                if (onEvent) onEvent({ type: "thinking", delta: inner.delta });
+              } else if (onEvent && inner?.type === "text_delta" && inner.delta) {
+                onEvent({ type: "text", delta: inner.delta });
+              }
+            } else if (onEvent && event.type === "tool_execution_start") {
+              onEvent({ type: "tool_start", name: event.toolName });
+            } else if (onEvent && event.type === "tool_execution_end") {
+              onEvent({ type: "tool_end", name: event.toolName, isError: !!event.isError });
+            }
+          } catch {}
+        });
+        arm();
+        try {
+          await session.prompt(
+            promptFor(c, question, mode, assistant),
+            Array.isArray(images) && images.length ? { images } : undefined,
+          );
+          const last = session.messages.at(-1);
+          if (last?.role !== "assistant" || last.stopReason === "error" || last.stopReason === "aborted")
+            throw Error("模型请求失败或超时，请检查 Pi 的模型连接。");
+          const answer = session.getLastAssistantText();
+          if (!answer) throw Error("没有收到模型回答。");
+          if (meta) meta.thinking = thinkingText;
+          return custom ? custom.redact(answer) : answer;
+        } catch {
+          throw Error(custom?.failure() ?? "模型请求失败或超时，请检查 Pi 的模型连接。");
+        } finally {
+          unsubscribe();
+          clearTimeout(timeout);
+        }
       } finally {
-        unsubscribe();
-        clearTimeout(timeout);
-        prior = [];
         selected = undefined;
-        session.agent.reset();
-        if (custom) session.modelRuntime.unregisterProvider(choice.provider);
+        if (scratchFile) {
+          try {
+            if (existsSync(scratchFile)) unlinkSync(scratchFile);
+          } catch {}
+        }
+        if (custom) session.modelRuntime.unregisterProvider(custom.choice?.provider ?? "tracepi-" + model.slice(7));
       }
     },
   };
@@ -934,10 +1019,16 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
           return { calls: flow.addCalls(a.id, a.rows, a.imported === true) };
         case "clear": {
           const c = flow.read(a.id);
-          if (a.assistant === undefined) return { chat: flow.saveChat(c, []).chat };
+          if (a.assistant === undefined) {
+            const chat = flow.saveChat(c, []).chat;
+            pi.clearConversation(c.id);
+            return { chat };
+          }
           const clearInject = a.assistant === "inject";
           const kept = (c.chat ?? []).filter((t) => (clearInject ? t.assistant !== "inject" : t.assistant === "inject"));
-          return { chat: flow.saveChat(c, kept).chat };
+          const chat = flow.saveChat(c, kept).chat;
+          pi.clearConversation(c.id, clearInject ? "inject" : "analysis");
+          return { chat };
         }
         case "ask":
           return await askAction(a, emit);
