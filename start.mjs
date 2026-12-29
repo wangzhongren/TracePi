@@ -319,7 +319,8 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
     model?.startsWith("custom:") ? model.slice(7) + "/" + settings.data.profiles[model.slice(7)].name : model;
   const token = randomUUID();
   let origin,
-    busy = false;
+    busy = false,
+    panelActionBusy = false;
   // All model requests share one Pi session: run them strictly one at a time.
   let modelChain = Promise.resolve();
   const askModel = (c, question, model, mode = "chat", onEvent, meta, images, assistant = "analysis") => {
@@ -810,6 +811,29 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
       const c = await flow.refresh(a.id);
       return livePayload(c);
     }
+    // 打开控制面板窗口、签发面板地址不修改任务数据，不受工作台忙碌锁影响：AI 回复或长操作进行中也能打开看板。
+    if (a.op === "panel-page" || a.op === "panel-window") {
+      const c = flow.read(a.id);
+      const sid = typeof a.script === "string" ? a.script.trim() : "";
+      const script = (c.injections?.scripts ?? []).find((s) => s.id === sid);
+      if (!script?.panel) throw Error("控制面板脚本不存在或尚未注册控制面板。");
+      const key = issuePanelKey(c.id, sid);
+      const url = origin + "/panel/" + c.id + "/" + sid + "?key=" + key;
+      if (a.op === "panel-page") return { url, key };
+      let launched;
+      try {
+        launched = openPanelWindow(url);
+      } catch (err) {
+        launched = { opened: false, reason: err?.message || "无法打开独立窗口" };
+      }
+      return {
+        url,
+        key,
+        opened: launched?.opened === true,
+        mode: launched?.opened === true ? launched.mode || "electron" : "browser",
+        ...(launched?.reason ? { reason: String(launched.reason) } : {}),
+      };
+    }
     if (busy) throw Error("工作台正忙，请稍后再试。");
     busy = true;
     try {
@@ -954,34 +978,14 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
           const key = issueTestKey(c.id);
           return { url: origin + "/test/" + c.id + "?key=" + key, key };
         }
-        case "panel-page": {
-          const c = flow.read(a.id);
-          const sid = typeof a.script === "string" ? a.script.trim() : "";
-          const script = (c.injections?.scripts ?? []).find((s) => s.id === sid);
-          if (!script?.panel) throw Error("控制面板脚本不存在或尚未注册控制面板。");
-          const key = issuePanelKey(c.id, sid);
-          return { url: origin + "/panel/" + c.id + "/" + sid + "?key=" + key, key };
-        }
+        case "panel-page":
         case "panel-window": {
           const c = flow.read(a.id);
           const sid = typeof a.script === "string" ? a.script.trim() : "";
           const script = (c.injections?.scripts ?? []).find((s) => s.id === sid);
           if (!script?.panel) throw Error("控制面板脚本不存在或尚未注册控制面板。");
           const key = issuePanelKey(c.id, sid);
-          const url = origin + "/panel/" + c.id + "/" + sid + "?key=" + key;
-          let launched;
-          try {
-            launched = openPanelWindow(url);
-          } catch (err) {
-            launched = { opened: false, reason: err?.message || "无法打开独立窗口" };
-          }
-          return {
-            url,
-            key,
-            opened: launched?.opened === true,
-            mode: launched?.opened === true ? launched.mode || "electron" : "browser",
-            ...(launched?.reason ? { reason: String(launched.reason) } : {}),
-          };
+          return { url: origin + "/panel/" + c.id + "/" + sid + "?key=" + key, key };
         }
         case "package-start": {
           if (!a.model || !validModel(a.model) || a.model !== settings.data.active)
@@ -1177,14 +1181,15 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
         }
         const action = typeof body?.action === "string" ? body.action.trim() : "";
         if (!action) return fail(400, "缺少 action。");
-        if (busy) return fail(409, "工作台正忙，请稍后再试。");
-        busy = true;
+        // 面板操作只占用自己的串行锁，不等待 AI 回复等其他工作台操作。
+        if (panelActionBusy) return fail(409, "正在执行上一个面板操作，请稍后再试。");
+        panelActionBusy = true;
         try {
           const result = await flow.triggerScript(panelAction[1], panelAction[2], action, body?.input);
           res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
           res.end(JSON.stringify(result));
         } finally {
-          busy = false;
+          panelActionBusy = false;
         }
         return;
       }

@@ -868,6 +868,47 @@ test("standalone control panel page: script info, operation, result and live log
     body: JSON.stringify({ action: "" }),
   });
   assert.equal(missing.status, 400);
+
+  // AI 回复等长操作占用工作台忙碌锁时，打开看板与在面板中执行操作不应被阻塞
+  let releaseFinish, releaseTrigger;
+  const originalTrigger = flow.triggerScript.bind(flow);
+  flow.finish = () =>
+    new Promise((resolve) => {
+      releaseFinish = () => resolve(flow.current);
+    });
+  const heldFinish = send("finish", { id, confirm: true });
+  try {
+    await sleep(80);
+    const windowWhileBusy = await send("panel-window", { id, script: injected.id });
+    assert.equal(windowWhileBusy.opened, true);
+    flow.triggerScript = async (...args) => {
+      await new Promise((resolve) => {
+        releaseTrigger = resolve;
+      });
+      return originalTrigger(...args);
+    };
+    const firstAction = fetch(dataPath("panel-action"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "status" }),
+    });
+    for (let i = 0; i < 40 && !releaseTrigger; i++) await sleep(20);
+    assert.ok(releaseTrigger, "工作台忙碌时面板操作仍应开始执行");
+    const secondAction = await fetch(dataPath("panel-action"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "status" }),
+    });
+    assert.equal(secondAction.status, 409);
+    assert.match((await secondAction.json()).error, /上一个面板操作/);
+    releaseTrigger();
+    assert.equal((await firstAction).status, 200);
+  } finally {
+    flow.triggerScript = originalTrigger;
+    releaseTrigger?.();
+    releaseFinish?.();
+    await heldFinish.catch(() => {});
+  }
 });
 
 test("main workbench window launches through the desktop launcher at startup", async (t) => {
