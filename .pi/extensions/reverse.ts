@@ -126,6 +126,48 @@ type Observation = {
   first: Shot;
   last: Shot | null;
 };
+export type InjectedScript = {
+  id: string;
+  purpose: string;
+  source: string;
+  sample: number;
+  injectedAt: string;
+  removedAt?: string;
+  error?: string;
+  events: number;
+};
+export type InjectionEvent = {
+  script: string;
+  type: "send" | "error";
+  at: number;
+  sample: number;
+  data: string;
+};
+export type Injections = { scripts: InjectedScript[]; events: InjectionEvent[]; dropped?: number };
+type WireEvent = { script: string; type: string; at: number; data: string };
+type WireInject = { cmd: string; id: string; ok: boolean; error?: string };
+type WireReply = Observation & { events?: WireEvent[]; inject?: WireInject; eventsDropped?: number };
+export type ObserverCommand =
+  | "sample"
+  | "stop"
+  | "stop-close"
+  | { cmd: "inject"; id: string; source: string; purpose: string }
+  | { cmd: "unload"; id: string };
+export type ScriptInfo = {
+  id: string;
+  purpose: string;
+  active: boolean;
+  sample: number;
+  injectedAt: string;
+  removedAt?: string;
+  error?: string;
+  events: number;
+};
+const MAX_SCRIPTS = 4;
+const MAX_EVENT_CHARS = 4000;
+const MAX_STORED_EVENTS = 200;
+const MAX_SCRIPT_HISTORY = 12;
+
 type CallNote = {
   feature: string;
   functionName: string;
@@ -195,6 +237,7 @@ type Case = {
   autoReview?: AutoReview;
   tests?: TestRun;
   dll?: DllInfo;
+  injections?: Injections;
   chat?: {
     q: string;
     a: string;
@@ -214,8 +257,8 @@ type Case = {
 };
 type Review = { goal: string; model: string; ask: (record: Case, prompt: string) => Promise<string> };
 
-// One private pipe per newly spawned child. Only fixed sample and stop commands
-// are accepted. Neither a script nor a process identifier comes from the client.
+// One private pipe per newly spawned child. Only fixed sample/stop commands and
+// AI-authored Frida probe scripts (sent over the pipe, never as process ids) are accepted.
 function openObserver(sample: Sample) {
   const proc = spawn(python, ["-I", join(root, "worker.py"), "watch", sample.path, sample.sha], {
     windowsHide: true,
@@ -225,6 +268,7 @@ function openObserver(sample: Sample) {
   const lines = createInterface({ input: proc.stdout, crlfDelay: Infinity });
   const replies = lines[Symbol.asyncIterator]();
   let closed = false;
+  let chain: Promise<unknown> = Promise.resolve();
   function close() {
     if (closed) return;
     closed = true;
@@ -235,17 +279,18 @@ function openObserver(sample: Sample) {
   proc.on("error", close);
   proc.stdin.on("error", close);
   proc.stdout.on("error", close);
-  async function request(command?: "sample" | "stop" | "stop-close"): Promise<Observation> {
+  async function send(command?: ObserverCommand): Promise<WireReply> {
     if (closed) throw Error("观测会话已断开。");
+    const object = typeof command === "object";
     const timer = setTimeout(
       () => {
         close();
         proc.kill();
       },
-      command ? 8000 : 25000,
+      command ? (object ? 15000 : 8000) : 25000,
     );
     try {
-      if (command) proc.stdin.write(command + "\n");
+      if (command) proc.stdin.write((typeof command === "string" ? command : JSON.stringify(command)) + "\n");
       const line = await replies.next();
       if (line.done) throw Error("观测器未返回结果，进程状态未知。");
       const { result, error } = JSON.parse(line.value);
@@ -256,6 +301,15 @@ function openObserver(sample: Sample) {
     } finally {
       clearTimeout(timer);
     }
+  }
+  // Serialize commands on the single pipe so concurrent sampling and injection replies never interleave.
+  function request(command?: ObserverCommand): Promise<WireReply> {
+    const run = chain.then(() => send(command));
+    chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
   return { request, close };
 }
@@ -345,6 +399,45 @@ export function featureMarkdown(c: Case, index?: number) {
   return lines.join("\n");
 }
 
+function injectionMarkdown(c: Case) {
+  const scripts = c.injections?.scripts ?? [];
+  const events = c.injections?.events ?? [];
+  if (!scripts.length && !events.length) return "";
+  const lines = [
+    "## Frida 注入采集",
+    "",
+    "注入脚本由模型在主聊天中编写，经本地观测会话载入目标进程。回传数据只代表脚本记录到的运行时事件。",
+    "",
+    "| 脚本 | 用途 | 注入采样 | 状态 | 回传条数 |",
+    "|---|---|---:|---|---:|",
+    ...scripts.map(
+      (s) =>
+        "| " +
+        [
+          md(s.id),
+          md(s.purpose || "—"),
+          String(s.sample),
+          s.error ? "失败：" + md(s.error) : s.removedAt ? "已卸载" : "运行中",
+          String(s.events),
+        ].join(" | ") +
+        " |",
+    ),
+  ];
+  if (events.length) {
+    lines.push("", "| 脚本 | 类型 | 采样 | 数据 |", "|---|---|---:|---|");
+    for (const e of events.slice(-100))
+      lines.push(
+        "| " +
+          [md(e.script), e.type === "error" ? "错误" : "send", String(e.sample), md(e.data.slice(0, 300))]
+            .join(" | ") +
+          " |",
+      );
+    if (events.length > 100) lines.push("", "仅列出最近 100 条事件。");
+  } else lines.push("", "尚未收到脚本回传的数据。");
+  if (c.injections?.dropped) lines.push("", `超出上限而丢弃的事件 ${c.injections.dropped} 条。`);
+  lines.push("");
+  return lines.join("\n");
+}
 export function renderReport(c: Case) {
   const s = c.sample,
     d = c.dynamic,
@@ -503,6 +596,7 @@ export function renderReport(c: Case) {
       );
     }
   } else lines.push("失败原因　" + md(c.error!));
+  if (c.injections?.scripts?.length || c.injections?.events?.length) lines.push("", injectionMarkdown(c));
   if (c.watches?.length) lines.push("", watchReportMarkdown(c));
   if (c.features?.length) lines.push("", featureMarkdown(c));
   if (c.tests) lines.push("", testsMarkdown(c));
@@ -510,13 +604,92 @@ export function renderReport(c: Case) {
     "",
     "## 覆盖范围与限制",
     "",
-    "本次分析覆盖 PE 结构、普通导入和模块快照，每次最多记录 512 个模块。报告对照首次和最后一次有效快照，可能漏掉期间短暂加载的模块。观测器与系统依赖均可能引入额外模块。模块已加载不能证明某函数已执行。功能观察只反映相邻采样时刻的模块列表差异，属于时间相关、待验证的线索；测试结果只针对本记录计算，不重新启动目标程序，也不代表目标程序的普遍行为。",
+    "本次分析覆盖 PE 结构、普通导入和模块快照，每次最多记录 512 个模块。报告对照首次和最后一次有效快照，可能漏掉期间短暂加载的模块。观测器与系统依赖均可能引入额外模块。模块已加载不能证明某函数已执行。功能观察只反映相邻采样时刻的模块列表差异，属于时间相关、待验证的线索；测试结果只针对本记录计算，不重新启动目标程序，也不代表目标程序的普遍行为。Frida 注入采集的数据由模型编写的脚本回传，只说明脚本记录到的运行时事件；脚本未记录到调用不能证明函数未执行，关键字段应结合其他证据核对。",
     "",
   );
   return lines.join("\n");
 }
 
 // The in-memory selection is the execution authority. Archived JSON never authorizes a launch.
+function mergeInjections(
+  base: Injections | undefined,
+  command: ObserverCommand,
+  result: WireInject | undefined,
+  rawEvents: WireEvent[],
+  droppedFromWire: number,
+  sample: number,
+  at: string,
+  ended: boolean,
+): Injections | undefined {
+  const scripts = (base?.scripts ?? []).map((s) => ({ ...s }));
+  const events = [...(base?.events ?? [])];
+  let dropped = (base?.dropped ?? 0) + (droppedFromWire || 0);
+  let touched = !!base;
+  if (typeof command === "object" && command.cmd === "inject" && !scripts.some((s) => s.id === command.id)) {
+    const ok = result?.ok === true;
+    scripts.push({
+      id: command.id,
+      purpose: command.purpose,
+      source: ok ? command.source : "",
+      sample,
+      injectedAt: at,
+      ...(ok ? {} : { removedAt: at, error: String(result?.error ?? "脚本注入失败。").slice(0, 400) }),
+      events: 0,
+    });
+    touched = true;
+  }
+  if (typeof command === "object" && command.cmd === "unload") {
+    const entry = scripts.find((s) => s.id === command.id && !s.removedAt);
+    if (entry && result?.ok) {
+      entry.removedAt = at;
+      touched = true;
+    }
+  }
+  for (const raw of rawEvents) {
+    if (!raw || typeof raw !== "object") continue;
+    const id = String(raw.script ?? "").slice(0, 16);
+    const entry = scripts.find((s) => s.id === id);
+    if (!entry) continue;
+    let data = "";
+    if (typeof raw.data === "string") data = raw.data;
+    else {
+      try {
+        data = JSON.stringify(raw.data ?? null);
+      } catch {
+        data = String(raw.data ?? "");
+      }
+    }
+    entry.events += 1;
+    events.push({
+      script: id,
+      type: raw.type === "error" ? "error" : "send",
+      at: Number.isFinite(Number(raw.at)) ? Number(raw.at) : 0,
+      sample,
+      data: data.slice(0, MAX_EVENT_CHARS),
+    });
+    touched = true;
+  }
+  if (events.length > MAX_STORED_EVENTS) {
+    dropped += events.length - MAX_STORED_EVENTS;
+    events.splice(0, events.length - MAX_STORED_EVENTS);
+  }
+  if (ended) {
+    for (const s of scripts)
+      if (!s.removedAt) {
+        s.removedAt = at;
+        touched = true;
+      }
+  }
+  while (scripts.filter((s) => s.removedAt).length > MAX_SCRIPT_HISTORY) {
+    const index = scripts.findIndex((s) => s.removedAt);
+    if (index < 0) break;
+    scripts.splice(index, 1);
+    touched = true;
+  }
+  if (!touched) return base;
+  return { scripts, events, ...(dropped ? { dropped } : {}) };
+}
+
 export class Workflow {
   dir: string;
   current?: Case;
@@ -808,6 +981,131 @@ export class Workflow {
     this.replace(next);
     return { record: next, watch: target };
   }
+  // ---------- Frida 注入：AI 编写脚本，经同一观测会话注入目标进程 ----------
+  private scriptList(c: Case): ScriptInfo[] {
+    return (c.injections?.scripts ?? []).map((s) => ({
+      id: s.id,
+      purpose: s.purpose,
+      active: !s.removedAt,
+      sample: s.sample,
+      injectedAt: s.injectedAt,
+      removedAt: s.removedAt,
+      error: s.error,
+      events: s.events,
+    }));
+  }
+  async injectScript(
+    id: string,
+    input: { source?: unknown; purpose?: unknown; waitMs?: unknown },
+  ): Promise<{
+    ok: boolean;
+    id: string;
+    error?: string;
+    sample?: number;
+    events?: InjectionEvent[];
+    eventCount?: number;
+    eventsTruncated?: boolean;
+    scripts?: ScriptInfo[];
+  }> {
+    if (this.busy) throw Error("工作台正忙，请稍后再试。");
+    const c = this.read(id);
+    if (this.current?.id !== id) throw Error("只能为当前任务注入脚本。");
+    if (c.phase !== "observing" || c.dynamic?.status !== "running" || !this.observer)
+      throw Error("Frida 正在运行时才能注入脚本。");
+    const source = typeof input?.source === "string" ? input.source.replace(/\r\n/g, "\n").trim() : "";
+    if (!source) throw Error("脚本内容不能为空。");
+    if (source.length > 20000) throw Error("脚本超过 20000 个字符。");
+    const purpose =
+      typeof input?.purpose === "string"
+        ? input.purpose.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 120)
+        : "";
+    const waitMs = Math.max(
+      0,
+      Math.min(5000, Number.isFinite(Number(input?.waitMs)) ? Number(input.waitMs) : 1500),
+    );
+    const scripts = c.injections?.scripts ?? [];
+    if (scripts.filter((s) => !s.removedAt).length >= MAX_SCRIPTS)
+      throw Error("同时最多运行 4 个注入脚本，请先卸载不用的脚本。");
+    const nextNum = scripts.reduce((m, s) => Math.max(m, parseInt(s.id.replace(/\D/g, ""), 10) || 0), 0) + 1;
+    const scriptId = "p" + nextNum;
+    const after = await this.capture(c, { cmd: "inject", id: scriptId, source, purpose });
+    const entry = after.injections?.scripts.find((s) => s.id === scriptId);
+    if (!entry || entry.error) {
+      return {
+        ok: false,
+        id: scriptId,
+        error: entry?.error || "脚本注入失败，观测可能已结束。",
+        scripts: this.scriptList(after),
+      };
+    }
+    if (waitMs > 0) await new Promise((ok) => setTimeout(ok, waitMs));
+    let latest = this.current?.id === id ? this.current : this.read(id);
+    if (latest.phase === "observing" && latest.dynamic?.status === "running") latest = await this.refresh(id);
+    const events = (latest.injections?.events ?? []).filter((e) => e.script === scriptId);
+    const current = latest.injections?.scripts.find((s) => s.id === scriptId);
+    return {
+      ok: true,
+      id: scriptId,
+      sample: entry.sample,
+      events: events.slice(-40).map((e) => ({ ...e, data: e.data.slice(0, 2000) })),
+      eventCount: current?.events ?? events.length,
+      ...(events.length > 40 ? { eventsTruncated: true } : {}),
+      scripts: this.scriptList(latest),
+    };
+  }
+  async unloadScript(id: string, scriptId: string) {
+    if (this.busy) throw Error("工作台正忙，请稍后再试。");
+    const c = this.read(id);
+    if (this.current?.id !== id) throw Error("只能为当前任务卸载脚本。");
+    const sid = String(scriptId ?? "").trim();
+    const entry = (c.injections?.scripts ?? []).find((s) => s.id === sid);
+    if (!entry) throw Error("没有找到注入脚本 " + sid + "。");
+    if (entry.removedAt)
+      return { ok: true, id: sid, note: "脚本已卸载或已随会话结束。", scripts: this.scriptList(c) };
+    if (c.phase !== "observing" || c.dynamic?.status !== "running" || !this.observer) {
+      const at = new Date().toISOString();
+      const next: Case = {
+        ...c,
+        injections: {
+          ...c.injections!,
+          scripts: c.injections!.scripts.map((s) =>
+            s.id === sid && !s.removedAt ? { ...s, removedAt: at } : s,
+          ),
+        },
+      };
+      this.replace(next);
+      return { ok: true, id: sid, note: "观测已结束，脚本已失效。", scripts: this.scriptList(next) };
+    }
+    const after = await this.capture(c, { cmd: "unload", id: sid });
+    const now = after.injections?.scripts.find((s) => s.id === sid);
+    return {
+      ok: !!now?.removedAt,
+      id: sid,
+      ...(now?.removedAt ? {} : { error: "卸载失败，脚本可能仍在运行。" }),
+      scripts: this.scriptList(after),
+    };
+  }
+  async readInjections(id: string, scriptId?: string) {
+    const c0 = this.read(id);
+    if (c0.phase === "observing" && c0.dynamic?.status === "running" && c0.id === this.current?.id)
+      await this.refresh(id);
+    const c = this.current?.id === id ? this.current : this.read(id);
+    const all = c.injections?.events ?? [];
+    const sid = typeof scriptId === "string" ? scriptId.trim() : "";
+    const filtered = sid ? all.filter((e) => e.script === sid) : all;
+    const running = c.phase === "observing" && c.dynamic?.status === "running";
+    return {
+      ok: true,
+      available: running,
+      scripts: this.scriptList(c),
+      total: filtered.length,
+      dropped: c.injections?.dropped ?? 0,
+      events: filtered.slice(-40).map((e) => ({ ...e, data: e.data.slice(0, 2000) })),
+      ...(filtered.length > 40 ? { eventsTruncated: true } : {}),
+      ...(running ? {} : { note: "Frida 观测已结束，不能再注入或读取新事件，只能引用已保存的数据。" }),
+    };
+  }
+
   applyWatchRule(
     id: string,
     input: {
@@ -1208,7 +1506,7 @@ export class Workflow {
             action: "dynamic",
             a:
               (next.phase === "observing"
-                ? `Frida 已启动。首次快照记录了 ${d.first.modules.length} 个模块。你可以操作程序，随时提问，完成后手动停止并生成报告。`
+                ? `Frida 已启动。首次快照记录了 ${d.first.modules.length} 个模块。你可以操作程序，随时提问，完成后手动停止并生成报告。主聊天现在可以编写 Frida 注入脚本并注入当前进程，动态获取函数调用、入参、返回值等数据。`
                 : "程序已经退出或观测已断开。已保留最后一次有效快照，等待手动生成报告。") +
               (started.length
                 ? `\n已开始观察「${started.map((w) => w.name).join("」「")}」，基线采样 #${d.samples}。`
@@ -1240,26 +1538,45 @@ export class Workflow {
     }
   }
 
-  private async capture(c: Case, command: "sample" | "stop" | "stop-close") {
-    let d: Observation;
+  private async capture(c: Case, command: ObserverCommand) {
+    let reply: WireReply;
     let failed = false;
     try {
       if (!this.observer) throw Error("会话已断开。");
-      d = await this.observer.request(command);
+      reply = await this.observer.request(command);
     } catch {
       failed = true;
-      d = { ...c.dynamic!, status: "disconnected" };
+      reply = { ...c.dynamic!, status: "disconnected" };
     }
+    const rawEvents = failed || !Array.isArray(reply.events) ? [] : reply.events;
+    const wireInject = failed ? undefined : reply.inject;
+    const droppedFromWire = failed ? 0 : Number(reply.eventsDropped) || 0;
+    const { events: _events, inject: _inject, eventsDropped: _dropped, ...snapshot } = reply;
+    const d: Observation = snapshot;
     const base = this.current?.id === c.id ? this.current : c;
     rememberModules(d, base.dynamic);
     const at = new Date().toISOString();
     const ingested = ingestSnapshot(base, d, { at, failed });
+    const phase = d.status === "running" ? "observing" : "ended";
+    const injections = mergeInjections(
+      base.injections,
+      command,
+      wireInject ?? (failed && typeof command === "object" && command.cmd === "inject"
+        ? { cmd: "inject", id: command.id, ok: false, error: "观测连接中断，脚本未注入。" }
+        : undefined),
+      rawEvents,
+      droppedFromWire,
+      d.samples ?? base.dynamic?.samples ?? 0,
+      at,
+      phase === "ended",
+    );
     const next: Case = {
       ...base,
       dynamic: d,
-      phase: d.status === "running" ? "observing" : "ended",
+      phase,
       watches: ingested.watches,
       idle: ingested.idle,
+      ...(injections ? { injections } : {}),
     };
     if (next.phase === "ended") {
       this.observer?.close();
@@ -1372,6 +1689,44 @@ export class Workflow {
 }
 
 // Keep local paths, hashes, PIDs and raw files out of model evidence.
+export function injectionEvidence(c: Case) {
+  const running = c.phase === "observing" && !!c.dynamic?.interactive && c.dynamic.status === "running";
+  const scripts = (c.injections?.scripts ?? []).map((s) => ({
+    id: s.id,
+    purpose: s.purpose,
+    active: !s.removedAt,
+    sample: s.sample,
+    events: s.events,
+    ...(s.error ? { error: s.error } : {}),
+  }));
+  const events = (c.injections?.events ?? []).slice(-20).map((e) => ({
+    script: e.script,
+    type: e.type,
+    sample: e.sample,
+    at: e.at,
+    data: e.data.slice(0, 600),
+  }));
+  const dropped = c.injections?.dropped ?? 0;
+  if (!running && !scripts.length && !events.length) return undefined;
+  if (running)
+    return {
+      available: true,
+      tool: "frida_inject",
+      note:
+        "Frida 会话正在运行：主聊天可以编写 Frida JavaScript 程序并通过 frida_inject 注入当前进程，动态获取函数调用、入参、返回值等数据。" +
+        "脚本在目标进程内运行，用 send(数据) 回传，注入后随采样返回；可用 action=events 读取新事件，action=unload 卸载脚本。",
+      scripts,
+      events,
+      ...(dropped ? { dropped } : {}),
+    };
+  return {
+    available: false,
+    note: "Frida 观测已结束，不能再注入脚本或获取新事件，只能引用已采集的事件。",
+    scripts,
+    events,
+    ...(dropped ? { dropped } : {}),
+  };
+}
 export function evidence(c: Case) {
   const s = c.sample,
     d = c.dynamic;
@@ -1409,6 +1764,7 @@ export function evidence(c: Case) {
     callNoteCount: c.calls?.length ?? 0,
     comparison: compare(c),
     watch: (c.watches ?? []).length ? watchBrief(c) : undefined,
+    injection: injectionEvidence(c),
     tests: c.tests
       ? {
           total: c.tests.results.length,
@@ -1430,16 +1786,22 @@ export function register(
   suggest?: (action: string) => void,
 ) {
   pi.on("session_start", async (_evt, ctx) => {
-    pi.setActiveTools(["reverse_evidence"]);
+    pi.setActiveTools(["reverse_evidence", "frida_inject"]);
     ctx.ui.setStatus("reverse", "TracePi · /reverse");
   });
   pi.on("tool_call", async (e) => {
-    if (e.toolName !== "reverse_evidence") return { block: true, reason: "仅开放当前样本的只读证据。" };
+    if (!["reverse_evidence", "frida_inject"].includes(e.toolName))
+      return { block: true, reason: "仅开放当前任务的证据与 Frida 注入工具。" };
+  });
+  const toolText = (value: unknown) => ({
+    content: [{ type: "text" as const, text: JSON.stringify(value) }],
+    details: {},
   });
   pi.registerTool({
     name: "reverse_evidence",
     label: "当前分析证据",
-    description: "获取当前任务最新证据。可用 next 建议界面操作，只展示给用户选择，不执行操作。",
+    description:
+      "获取当前任务最新证据。injection.available 为 true 时表示 Frida 正在运行，可编写程序通过 frida_inject 注入并动态获取数据。可用 next 建议界面操作，只展示给用户选择，不执行操作。",
     parameters: Type.Object({
       next: Type.Optional(
         Type.Union(["static", "run", "dynamic", "report", "export", "pick"].map((v) => Type.Literal(v))),
@@ -1449,7 +1811,50 @@ export function register(
       const c = selection();
       if (params.next) suggest?.(params.next);
       const result = c ? evidence(c) : { status: "请先用 /reverse 打开样本。" };
-      return { content: [{ type: "text", text: JSON.stringify(result) }], details: {} };
+      return toolText(result);
+    },
+  });
+  pi.registerTool({
+    name: "frida_inject",
+    label: "注入 Frida 脚本",
+    description:
+      "Frida 观测运行中时，把 AI 编写的 Frida JavaScript 程序注入当前进程并取回 send() 回传的数据。action=inject 需要 script（最多 20000 字符），等待 waitMs 毫秒后返回已收集事件；action=events 读取新事件（可用 id 过滤）；action=unload 需要 id 卸载脚本；action=list 查看脚本。只能在 Frida 观测运行中调用；injection.available 为 false 时不能注入。",
+    parameters: Type.Object({
+      action: Type.Optional(
+        Type.Union(
+          ["inject", "events", "unload", "list"].map((v) => Type.Literal(v)),
+          { description: "inject 注入并收集；events 读取事件；unload 卸载；list 查看脚本。" },
+        ),
+      ),
+      script: Type.Optional(Type.String({ description: "Frida JavaScript 源码，用 send(数据) 回传；最多 20000 字符。" })),
+      purpose: Type.Optional(Type.String({ description: "脚本用途的简短说明。" })),
+      id: Type.Optional(Type.String({ description: "脚本编号（如 p1），用于 events 过滤或 unload。" })),
+      waitMs: Type.Optional(Type.Number({ description: "注入后等待收集的毫秒数（0–5000，默认 1500）。" })),
+    }),
+    async execute(_id, params) {
+      const c = selection();
+      if (!c) return toolText({ ok: false, error: "当前没有打开的任务。" });
+      try {
+        const action: string = params.action || (params.script ? "inject" : "events");
+        if (action === "inject") {
+          if (typeof params.script !== "string" || !params.script.trim())
+            return toolText({ ok: false, error: "注入脚本需要 script 参数（Frida JavaScript 源码）。" });
+          return toolText(
+            await flow.injectScript(c.id, {
+              source: params.script,
+              purpose: params.purpose,
+              waitMs: params.waitMs,
+            }),
+          );
+        }
+        if (action === "unload") {
+          if (!params.id) return toolText({ ok: false, error: "卸载脚本需要 id 参数。" });
+          return toolText(await flow.unloadScript(c.id, params.id));
+        }
+        return toolText(await flow.readInjections(c.id, params.id));
+      } catch (e) {
+        return toolText({ ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
     },
   });
   pi.on("session_shutdown", async () => flow.disconnect());

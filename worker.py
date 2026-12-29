@@ -74,7 +74,7 @@ def inspect(path, data, sha):
                     pefile=pefile.__version__)
 
 
-# No user-provided scripts, process identifiers, memory reads or API interception.
+# Built-in snapshot script. AI-written probe scripts may be injected by the host on request.
 SNAPSHOT = """
 rpc.exports = {
     snapshot() {
@@ -99,6 +99,105 @@ def observe(path, sha, expected):
     device = frida.get_local_device()
     start = time.monotonic()
     pid = device.spawn(str(path), argv=[str(path)], cwd=str(path.parent), envp=env, stdio="pipe")
+
+    MAX_SCRIPTS = 4
+    MAX_EVENTS = 400
+    MAX_EVENT_CHARS = 4000
+    scripts = {}
+    events = []
+    events_lock = threading.Lock()
+    dropped_events = 0
+
+    def push_event(script_id, kind, payload):
+        nonlocal dropped_events
+        if isinstance(payload, str):
+            text = payload
+        else:
+            try:
+                text = json.dumps(payload, ensure_ascii=False, default=str)
+            except Exception:
+                text = str(payload)
+        text = text[:MAX_EVENT_CHARS]
+        with events_lock:
+            if len(events) >= MAX_EVENTS:
+                events.pop(0)
+                dropped_events += 1
+            events.append(dict(script=script_id, type=kind,
+                               at=round((time.monotonic() - start) * 1000), data=text))
+
+    def message_handler(script_id):
+        def on_message(message, data):
+            kind = message.get("type") if isinstance(message, dict) else None
+            if kind == "send":
+                payload = message.get("payload")
+                if data:
+                    try:
+                        import base64
+                        raw = bytes(data)
+                        info = dict(payload) if isinstance(payload, dict) else {"payload": payload}
+                        if len(raw) <= 8192:
+                            info["binary_base64"] = base64.b64encode(raw).decode("ascii")
+                        else:
+                            info["binary_bytes"] = len(raw)
+                        payload = info
+                    except Exception:
+                        pass
+                push_event(script_id, "send", payload)
+            elif kind == "error":
+                push_event(script_id, "error", dict(
+                    description=str(message.get("description", "脚本错误"))[:1000],
+                    stack=str(message.get("stack", ""))[:2000]))
+        return on_message
+
+    def drain_events():
+        nonlocal dropped_events
+        with events_lock:
+            out = list(events)
+            events.clear()
+            dropped = dropped_events
+            dropped_events = 0
+        return out, dropped
+
+    def run_script_command(command):
+        cmd = command.get("cmd")
+        sid = str(command.get("id", ""))[:16]
+        if cmd == "inject":
+            source = command.get("source")
+            if not sid or not isinstance(source, str) or not source.strip():
+                return dict(cmd="inject", id=sid, ok=False, error="脚本为空。")
+            if sid in scripts and scripts[sid]["active"]:
+                return dict(cmd="inject", id=sid, ok=False, error="脚本编号已存在。")
+            if sum(1 for v in scripts.values() if v["active"]) >= MAX_SCRIPTS:
+                return dict(cmd="inject", id=sid, ok=False, error="同时最多运行 4 个注入脚本。")
+            if len(source) > 20000:
+                return dict(cmd="inject", id=sid, ok=False, error="脚本超过 20000 个字符。")
+            script = None
+            try:
+                script = session.create_script(source, name="tracepi-" + sid)
+                script.on("message", message_handler(sid))
+                script.load()
+            except Exception as err:
+                if script is not None:
+                    try:
+                        script.unload()
+                    except Exception:
+                        pass
+                return dict(cmd="inject", id=sid, ok=False,
+                            error=(type(err).__name__ + " · " + str(err))[:400])
+            scripts[sid] = dict(script=script, active=True)
+            return dict(cmd="inject", id=sid, ok=True)
+        if cmd == "unload":
+            entry = scripts.get(sid)
+            if not entry or not entry["active"]:
+                return dict(cmd="unload", id=sid, ok=False, error="脚本未在运行。")
+            try:
+                entry["script"].unload()
+            except Exception as err:
+                return dict(cmd="unload", id=sid, ok=False,
+                            error=(type(err).__name__ + " · " + str(err))[:400])
+            entry["active"] = False
+            return dict(cmd="unload", id=sid, ok=True)
+        return None
 
     # Hold a Windows handle so timeout cleanup can never target a recycled PID.
     process_terminate = 0x0001
@@ -142,6 +241,13 @@ def observe(path, sha, expected):
             command = "sample"
             while True:
                 alive = _winapi.WaitForSingleObject(process, 0) == _winapi.WAIT_TIMEOUT
+                inject_result = None
+                if isinstance(command, dict):
+                    if alive and session is not None and not session.is_detached:
+                        inject_result = run_script_command(command)
+                    else:
+                        inject_result = dict(cmd=command.get("cmd"), id=str(command.get("id", ""))[:16],
+                                             ok=False, error="观测会话已结束。")
                 status = "running" if alive else "exited"
                 if alive:
                     try:
@@ -156,11 +262,23 @@ def observe(path, sha, expected):
                 result = dict(sha=sha, pid=pid, frida=frida.__version__, mode="spawn",
                               interactive=True, status=status, samples=count,
                               first=first, last=last, elapsed=round((time.monotonic() - start) * 1000))
+                pending, dropped = drain_events()
+                if pending or dropped:
+                    result["events"] = pending
+                    if dropped:
+                        result["eventsDropped"] = dropped
+                if inject_result is not None:
+                    result["inject"] = inject_result
                 if status != "running":
+                    for entry in scripts.values():
+                        entry["active"] = False
                     return result
                 print(json.dumps({"result": result}, ensure_ascii=False), flush=True)
-                command = sys.stdin.readline().strip()
-                if command not in ("sample", "stop", "stop-close"):
+                raw = sys.stdin.readline()
+                if not raw:
+                    return None
+                command = parse_command(raw.strip())
+                if command is None:
                     # Lost the workbench. Detach without closing a running application.
                     return None
         finally:
@@ -178,6 +296,18 @@ def observe(path, sha, expected):
         finally:
             _winapi.CloseHandle(process)
 
+
+def parse_command(line):
+    if line in ("sample", "stop", "stop-close"):
+        return line
+    if line.startswith("{"):
+        try:
+            obj = json.loads(line)
+        except Exception:
+            return None
+        if isinstance(obj, dict) and obj.get("cmd") in ("inject", "unload"):
+            return obj
+    return None
 
 def main():
     command = sys.argv[1]

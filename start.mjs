@@ -11,6 +11,7 @@ import {
   SettingsManager,
   getAgentDir,
 } from "@earendil-works/pi-coding-agent";
+import { getSupportedThinkingLevels, clampThinkingLevel } from "@earendil-works/pi-ai/compat";
 import {
   root,
   demo,
@@ -58,7 +59,7 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
         register(
           pi,
           flow,
-          () => selected,
+          () => (selected && flow.current?.id === selected.id ? flow.current : selected),
           (action) => {
             suggestion = action;
           },
@@ -94,7 +95,7 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
       },
     ],
     systemPrompt:
-      "你是 TracePi 的 Windows 程序分析助手。仅根据当前任务的只读证据回答。使用中文纯文本，简明解释结论及其限制。",
+      "你是 TracePi 的 Windows 程序分析助手。仅根据当前任务提供的证据（静态分析、运行快照、功能观察、测试记录，以及你通过 frida_inject 注入脚本回传的事件）回答，证据不足时明确说明。使用中文纯文本，简明解释结论及其限制。",
   });
   await loader.reload();
   if (!loader.getSkills().skills.some((s) => s.name === "reverse")) throw Error("reverse Skill 加载失败");
@@ -103,12 +104,13 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
     settingsManager,
     resourceLoader: loader,
     sessionManager: SessionManager.inMemory(),
-    tools: ["reverse_evidence"],
-    thinkingLevel: "low",
+    tools: ["reverse_evidence", "frida_inject"],
+    thinkingLevel: "off",
   });
   if (extensionsResult.errors.length) throw Error(extensionsResult.errors[0].error);
   await session.bindExtensions({});
-  if (session.getActiveToolNames().join() !== "reverse_evidence") throw Error("Pi 工具权限检查失败");
+  if (session.getActiveToolNames().join() !== "reverse_evidence,frida_inject")
+    throw Error("Pi 工具权限检查失败");
   const available = session.modelRuntime.getAvailableSnapshot();
   const key = (m) => m.provider + "/" + m.id;
   const models = available.map(key);
@@ -120,18 +122,40 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
     get suggestion() {
       return suggestion;
     },
+    // Available thinking levels for a model key; custom profiles are registered with reasoning enabled.
+    thinking(modelKey) {
+      const active = typeof modelKey === "string" ? modelKey : "";
+      const custom = active.startsWith("custom:") ? active.slice(7) : "";
+      const model = custom
+        ? settings.data.profiles[custom]
+          ? { reasoning: true }
+          : null
+        : available.find((m) => key(m) === active);
+      return model ? getSupportedThinkingLevels(model) : [];
+    },
+    clampThinking(modelKey, level) {
+      const active = typeof modelKey === "string" ? modelKey : "";
+      const custom = active.startsWith("custom:") ? active.slice(7) : "";
+      const model = custom
+        ? settings.data.profiles[custom]
+          ? { reasoning: true }
+          : null
+        : available.find((m) => key(m) === active);
+      return model ? clampThinkingLevel(model, typeof level === "string" ? level : "off") : "off";
+    },
     // mode: "chat" (default) keeps dialogue history and recording instructions;
     // "rule" / "tests" / "assess" are task-directed data requests without history.
     async ask(c, question, model, mode = "chat") {
       suggestion = undefined;
       const custom = model.startsWith("custom:")
-        ? await settings.install(session.modelRuntime, model.slice(7))
+        ? await settings.install(session.modelRuntime, model.slice(7), (settings.data.thinking || "off") !== "off")
         : null;
       const choice = custom?.choice ?? available.find((m) => key(m) === model);
       if (!choice) throw Error("请在模型设置中配置可用的服务。");
       session.agent.reset();
       prior = mode === "chat" ? dialogue(c, choice) : [];
       await session.setModel(choice);
+      session.setThinkingLevel(settings.data.thinking || "off");
       selected = c;
       const timeout = setTimeout(() => void session.abort(), 90000);
       try {
@@ -178,6 +202,11 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
     );
     return run;
   };
+  const thinkingInfo = () => {
+    const level = settings.data.thinking || "off";
+    const active = settings.data.active || "";
+    return { level, effective: pi.clampThinking(active, level), levels: pi.thinking(active) };
+  };
   const state = (c) => ({
     record: c,
     comparison: c ? compare(c) : null,
@@ -186,6 +215,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
     history: flow.history(),
     models: pi.models,
     settings: settings.publicInfo(),
+    thinking: thinkingInfo(),
     preferred: pi.preferred,
     demo: existsSync(demo),
   });
@@ -478,6 +508,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
         idle: c.idle,
         watch: watchSummary(c),
         autoReview: c.autoReview,
+        injections: c.injections ?? null,
       };
     }
     if (busy) throw Error("工作台正忙，请稍后再试。");
@@ -488,7 +519,11 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
           const updated = await settings.update(a.config, pi.models);
           flow.cancelReview();
           flow.disableAutoReview();
-          return updated;
+          return { ...updated, thinkingInfo: thinkingInfo() };
+        }
+        case "thinking": {
+          settings.setThinking(a.level);
+          return { settings: settings.publicInfo(), thinking: thinkingInfo() };
         }
         case "probe":
           return settings.probe(a.config);
@@ -602,6 +637,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
             autoReview: record.autoReview,
             features: record.features,
             calls: record.calls,
+            injections: record.injections ?? null,
           };
         }
         case "tests-generate": {

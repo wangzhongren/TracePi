@@ -162,7 +162,7 @@ test("real Pi session, skill expansion and tool round trip with an offline model
   const c = await flow.analyze(demo);
   const pi = await createPi(flow);
   try {
-    assert.deepEqual(pi.session.getActiveToolNames(), ["reverse_evidence"]);
+    assert.deepEqual(pi.session.getActiveToolNames(), ["reverse_evidence", "frida_inject"]);
     const model = pi.models.find((n) => n.startsWith("openai/"));
     assert.ok(model);
     let turns = 0,

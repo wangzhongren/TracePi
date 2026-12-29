@@ -258,6 +258,43 @@ function imports() {
   ${s.importTotal > 128 ? '<div class="text">仅展示前 128 个库。</div>' : ""}</section>
   <section class="card"><div class="card-head">${icon("file")}<h2>文件信息</h2></div><div class="text"><p>入口 RVA　${hex(s.entry)}　 ·　 映像大小　${bytes(s.image)}</p><p>路径　${esc(s.path)}</p><p>SHA-256　<code>${esc(s.sha)}</code></p></div></section>`;
 }
+const thinkingLabels = { off: "关闭", minimal: "极低", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高" };
+function thinkingSelect() {
+  const info = data?.thinking || { level: "off", effective: "off", levels: [] };
+  const levels = Array.isArray(info.levels) ? info.levels : [];
+  const enabled = !!model && levels.length > 1;
+  const current = enabled ? (levels.includes(info.effective) ? info.effective : levels[0]) : "off";
+  const title = !model
+    ? "连接模型后可调节思考强度"
+    : !enabled
+      ? "当前模型不支持调节思考强度"
+      : "思考强度随模型配置保存，用于后续模型请求";
+  const options = enabled
+    ? levels.map((l) => `<option value="${esc(l)}" ${l === current ? "selected" : ""}>${esc(thinkingLabels[l] || l)}</option>`).join("")
+    : `<option value="off">${model ? "不支持" : "未连接"}</option>`;
+  return `<label class="thinking" title="${esc(title)}"><span>思考强度</span><select id="thinking-level" aria-label="思考强度" ${enabled ? "" : "disabled"}>${options}</select></label>`;
+}
+function injectionCard() {
+  const inj = c?.injections;
+  if (!inj || (!inj.scripts?.length && !inj.events?.length)) return "";
+  const scripts = inj.scripts || [];
+  const events = (inj.events || []).slice(-30);
+  return `<section class="card inj-card"><div class="card-head">${icon("spark")}<h2>Frida 注入脚本</h2><span class="count">${scripts.length}</span><span class="spacer"></span><small class="record-mode">${live() ? "可注入" : "已封存"}</small></div>
+    <div class="text"><p>${live() ? "Frida 会话运行中：主聊天可以让 AI 编写 Frida 注入脚本并注入当前进程，动态获取函数调用等数据。" : "观测已结束，注入脚本已停止，以下为已回传的数据。"}</p></div>
+    <div class="scroll"><table><thead><tr><th>脚本</th><th>用途</th><th>注入采样</th><th>状态</th><th>回传</th></tr></thead><tbody>${scripts
+      .map(
+        (s) =>
+          `<tr><td>${esc(s.id)}</td><td>${esc(s.purpose || "—")}</td><td>#${s.sample}</td><td>${s.error ? "失败：" + esc(s.error) : s.removedAt ? "已卸载" : "运行中"}</td><td>${s.events}</td></tr>`,
+      )
+      .join("")}</tbody></table></div>
+    ${
+      events.length
+        ? `<div class="scroll inj-events"><table><thead><tr><th>脚本</th><th>采样</th><th>数据</th></tr></thead><tbody>${events
+            .map((e) => `<tr><td>${esc(e.script)}</td><td>#${e.sample}</td><td><code>${esc(e.data.slice(0, 400))}</code></td></tr>`)
+            .join("")}</tbody></table></div>${inj.dropped ? `<p class="muted">超出上限而丢弃 ${inj.dropped} 条事件。</p>` : ""}`
+        : '<div class="text"><p>尚未收到脚本回传的数据。</p></div>'
+    }</section>`;
+}
 function dynamic() {
   const d = c.dynamic,
     x = data.comparison;
@@ -281,7 +318,7 @@ function dynamic() {
     <section class="card"><div class="card-head">${icon("layers")}<h2>模块清单</h2><span class="count">${x.modules.length}</span><span class="spacer"></span><button class="outline" data-record="modules">导出模块 CSV</button></div>
     ${d.modulesTruncated ? '<p class="bad">清单已达到 2048 项上限。</p>' : ""}
     <div class="scroll"><table><thead><tr><th>模块</th><th>直接导入</th><th>${d.mode === "spawn" ? "恢复前" : "首次快照"}</th><th>${d.interactive ? "最新快照" : d.mode === "spawn" ? "恢复后" : "第二次"}</th></tr></thead><tbody>
-    ${x.modules.map((n) => `<tr><td>${esc(n)}</td><td>${x.matched.some((v) => v.toLowerCase() === n.toLowerCase()) ? "是" : "—"}</td><td>${d.first.modules.includes(n) ? "✓" : "—"}</td><td>${d.last?.modules.includes(n) ? "✓" : "—"}</td></tr>`).join("")}</tbody></table></div></section>`
+    ${x.modules.map((n) => `<tr><td>${esc(n)}</td><td>${x.matched.some((v) => v.toLowerCase() === n.toLowerCase()) ? "是" : "—"}</td><td>${d.first.modules.includes(n) ? "✓" : "—"}</td><td>${d.last?.modules.includes(n) ? "✓" : "—"}</td></tr>`).join("")}</tbody></table></div></section>${injectionCard()}`
   );
 }
 // ---------- 第二阶段：功能观察面板 ----------
@@ -574,7 +611,9 @@ function intro() {
     ? `主模块为 <strong>${esc(d.first.arch)}</strong>，${x.modules.length} 个运行时模块中，有 <strong>${x.matched.length}</strong> 个与静态导入库同名。`
     : `样本为 <strong>${esc(s.arch)} ${esc(s.format)}</strong> 程序，包含 <strong>${s.sections.length}</strong> 个区段，从 <strong>${s.importTotal}</strong> 个库导入了 <strong>${s.importCount}</strong> 个符号。`;
   const hint = pendingReport()
-    ? "在聊天里描述操作和结果，功能文档与调用表会随对话更新。"
+    ? live()
+      ? "在聊天里描述操作和结果；连接模型后可让 AI 编写 Frida 注入脚本并注入当前进程，动态获取函数调用、入参、返回值等数据。"
+      : "在聊天里描述操作和结果，功能文档与调用表会随对话更新。"
     : c.error
       ? "尚未生成报告，请检查右侧错误信息。"
       : d
@@ -592,7 +631,7 @@ function assistant() {
     <div class="compose">
     ${c ? `<div class="suggestions"><button data-act="deps">${icon("link")}分析依赖</button><button data-act="explain">${icon("layers")}解读区段</button><button data-act="advance">${pendingReport() ? "查看观测" : c.report ? "查看报告" : "继续验证"} ${icon("arrow")}</button></div>` : ""}
     <form><textarea maxlength="4000" data-case="${esc(c?.id)}" rows="2" aria-label="向 Pi 提问" placeholder="${pendingReport() ? (live() ? "描述操作或已脱敏日志，也可说「我要分析导出功能」开始观察…" : "描述刚才的操作、结果或已脱敏日志…") : c ? "输入问题，或说「查看报告」…" : "可以先写下问题，选择程序后再发送…"}"></textarea>
-    <div class="row"><button class="muted" type="button" data-act="settings">${esc(model ? modelName() : "本地问答 · 连接模型")}</button><span class="spacer"></span><button class="primary send" type="submit" title="${c ? "发送" : "请先选择程序"}" aria-label="发送" ${c ? "" : "disabled"}>${icon("up")}</button></div></form>
+    <div class="row"><button class="muted" type="button" data-act="settings">${esc(model ? modelName() : "本地问答 · 连接模型")}</button>${thinkingSelect()}<span class="spacer"></span><button class="primary send" type="submit" title="${c ? "发送" : "请先选择程序"}" aria-label="发送" ${c ? "" : "disabled"}>${icon("up")}</button></div></form>
     </div>
   </section>`;
 }
@@ -753,7 +792,9 @@ async function configure(op) {
       const result = await api("probe", { config });
       feedback("连接成功 · " + result.elapsed + " ms　已收到模型回复，配置尚未变更。");
     } else {
-      data.settings = await api("settings", { config });
+      const saved = await api("settings", { config });
+      data.settings = saved;
+      if (saved.thinkingInfo) data.thinking = saved.thinkingInfo;
       model = activeModel();
       modal.close();
       render();
@@ -787,12 +828,15 @@ function updateLive(result) {
   if (diff < 0) return;
   const changed = JSON.stringify(c.dynamic.last) !== JSON.stringify(result.dynamic.last);
   const watchChanged = result.watch !== undefined && watchSignature(data.watch) !== watchSignature(result.watch);
+  const injChanged =
+    result.injections !== undefined && JSON.stringify(c.injections ?? null) !== JSON.stringify(result.injections);
   c.dynamic = result.dynamic;
   data.comparison = result.comparison;
   if (result.watches) c.watches = result.watches;
   if (result.idle) c.idle = result.idle;
   if (result.watch !== undefined) data.watch = result.watch;
   if (result.autoReview) c.autoReview = result.autoReview;
+  if (result.injections !== undefined) c.injections = result.injections;
   if (result.phase !== c.phase) {
     c.phase = result.phase;
     const item = data.history.find((h) => h.id === c.id);
@@ -806,7 +850,7 @@ function updateLive(result) {
   if ($("#sample-count")) $("#sample-count").textContent = sampleText();
   if ($("#elapsed")) $("#elapsed").textContent = c.dynamic.elapsed + " ms";
   updateWatchCounters();
-  if (changed || watchChanged) {
+  if (changed || watchChanged || injChanged) {
     const summary = document.createElement("div");
     summary.innerHTML = intro();
     $(".summary")?.replaceWith(summary.firstElementChild);
@@ -918,10 +962,39 @@ async function toggleAutoReview(el) {
     toast(err.message);
   }
 }
+async function setThinking(level) {
+  const el = $("#thinking-level");
+  if (el) el.disabled = true;
+  try {
+    const r = await api("thinking", { level });
+    data.settings = r.settings;
+    data.thinking = r.thinking;
+    if (el) {
+      el.value = r.thinking.effective;
+      const levels = r.thinking.levels || [];
+      el.disabled = !(model && levels.length > 1);
+    }
+    toast(
+      "思考强度已设为「" +
+        (thinkingLabels[r.thinking.level] || r.thinking.level) +
+        "」" +
+        (r.thinking.effective !== r.thinking.level
+          ? "（当前模型实际为「" + (thinkingLabels[r.thinking.effective] || r.thinking.effective) + "」）"
+          : ""),
+    );
+  } catch (e) {
+    if (el) {
+      el.value = data.thinking?.effective || "off";
+      el.disabled = false;
+    }
+    toast(e.message || "设置思考强度失败");
+  }
+}
 document.addEventListener("change", (e) => {
   if (e.target.id === "aiReview") $("#reviewOptions").hidden = !e.target.checked;
   if (e.target.id === "mod-changes") applyModuleFilter();
   if (e.target.id === "autoReview") toggleAutoReview(e.target);
+  if (e.target.id === "thinking-level") setThinking(e.target.value);
 });
 document.addEventListener("input", (e) => {
   if (e.target.id === "mod-search") applyModuleFilter();

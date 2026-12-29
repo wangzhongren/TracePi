@@ -1626,3 +1626,42 @@ details.round summary .muted {
 .module-table tr[hidden] {
   display: none;
 }
+.thinking {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: #5a6d92;
+  white-space: nowrap;
+  min-width: 0;
+}
+.thinking select {
+  border: 1px solid #d7e0f1;
+  border-radius: 7px;
+  background: #f7f9fe;
+  color: #345ed6;
+  font-size: 12px;
+  padding: 3px 5px;
+  height: 26px;
+  min-height: 0;
+  width: auto;
+  max-width: 86px;
+}
+.thinking select:disabled {
+  color: #98a3b8;
+  background: #f5f7fb;
+}
+.inj-card .inj-events {
+  margin-top: 8px;
+  max-height: 240px;
+}
+.inj-card code {
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+@media (max-width: 520px) {
+  .thinking span {
+    display: none;
+  }
+}

@@ -126,7 +126,7 @@ async function asStream(response, kind) {
   return new Response(events.join("\n\n") + "\n\n", { headers: { "Content-Type": "text/event-stream" } });
 }
 
-function provider(profile) {
+function provider(profile, reasoning = false) {
   const { kind, baseUrl, name, key } = profile;
   const api = protocols[kind];
   const expected = endpoint(kind, baseUrl).target;
@@ -135,7 +135,7 @@ function provider(profile) {
   const definition = {
     id: name,
     name,
-    reasoning: false,
+    reasoning,
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 32768,
@@ -187,19 +187,26 @@ function provider(profile) {
   return { config, definition, transport };
 }
 const tag = (kind) => "custom:" + kind;
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 export class ModelSettings {
   constructor(dir) {
     this.path = join(dir, "models.json");
     this.data = existsSync(this.path)
       ? JSON.parse(readFileSync(this.path, "utf8"))
-      : { active: "", profiles: {} };
+      : { active: "", profiles: {}, thinking: "off" };
+    if (!THINKING_LEVELS.includes(this.data.thinking)) this.data.thinking = "off";
+    if (!this.data.profiles) this.data.profiles = {};
   }
   publicInfo() {
     const profiles = {};
     for (const [kind, value] of Object.entries(this.data.profiles)) {
       profiles[kind] = { baseUrl: value.baseUrl, name: value.name, hasKey: !!value.sealed };
     }
-    return { active: this.data.active, profiles };
+    return { active: this.data.active, profiles, thinking: this.data.thinking || "off" };
+  }
+  setThinking(level) {
+    if (!THINKING_LEVELS.includes(level)) throw Error("无效的思考强度。");
+    this.write({ active: this.data.active, profiles: this.data.profiles, thinking: level });
   }
   write(next) {
     mkdirSync(dirname(this.path), { recursive: true });
@@ -235,7 +242,7 @@ export class ModelSettings {
       profiles[p.kind] = { kind: p.kind, name: p.name, baseUrl: p.baseUrl, sealed };
       active = tag(p.kind);
     } else if (active !== "" && !builtins.includes(active)) throw Error("请重新选择模型。");
-    this.write({ active, profiles });
+    this.write({ active, profiles, thinking: this.data.thinking || "off" });
     return this.publicInfo();
   }
   async probe(input) {
@@ -266,12 +273,12 @@ export class ModelSettings {
       throw Error(signal.aborted ? "连接超时，请检查服务是否可用。" : safeMessage(transport.status));
     }
   }
-  async install(runtime, kind) {
+  async install(runtime, kind, reasoning = false) {
     const input = this.data.profiles[kind];
     if (!input) throw Error("当前接口没有已保存的配置。");
     const profile = await this.resolve(input);
     const id = "tracepi-" + kind;
-    const { config, transport } = provider(profile);
+    const { config, transport } = provider(profile, reasoning);
     runtime.registerProvider(id, config);
     return {
       choice: runtime.getModel(id, profile.name),

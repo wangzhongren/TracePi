@@ -63,6 +63,7 @@ export function promptFor(c, question, mode = "chat") {
     reportReady: !!c.report,
     review: c.review,
     watch: (c.watches ?? []).length ? watchBrief(c) : undefined,
+    injection: e.injection,
     tests: e.tests,
     error: e.error,
   };
@@ -312,6 +313,12 @@ export function localReply(c, question) {
   let q = question.toLowerCase();
   const watched = watchAnswer(c, q);
   if (watched) return watched;
+  if (
+    c.dynamic?.interactive &&
+    c.dynamic.status === "running" &&
+    /动态(?:获取|拿|取|采集)|注入|hook|挂钩|插桩/.test(q)
+  )
+    return "Frida 正在运行，可以在主聊天中连接模型，让 AI 编写 Frida 注入脚本并注入当前进程，动态获取函数调用、入参、返回值等数据。注入的脚本通过 send() 回传数据，随后可在对话里读取或卸载。";
   if (c.dynamic?.interactive && /状态|还在|退出|变化|新增|减少|快照|模块列表|正在运行/.test(q)) {
     const d = c.dynamic;
     const status = {
