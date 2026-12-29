@@ -106,12 +106,11 @@ export function rulePrompt(c, watch, request) {
   );
 }
 
-export function nextStep(c, action, active) {
+export function nextStep(c, action) {
   if (!["pick", "static", "run", "dynamic", "report", "export"].includes(action)) return;
   if (["observing", "ended"].includes(c.phase) && action !== "static") return "dynamic";
   if (action === "dynamic" && !c.dynamic) action = "run";
   if ((action === "report" || action === "export") && !c.report) action = "run";
-  if (action === "run" && !active) return "resume";
   return action;
 }
 function command(q, c) {
@@ -249,13 +248,12 @@ export function watchIntent(question, c) {
 
 const help = {
   pick: "选择一个本地 EXE 后，我会先读取它的静态信息，并为新样本单独建立对话。",
-  resume: "这是历史任务。请重新选择原文件，校验通过后可以接着验证。之前的对话会保留。",
   static: "已采集静态证据，可以查看 PE 区段、入口和导入表。",
   dynamic: "已采集运行时模块快照，可查看两次采样的差异。",
   report: "报告已生成，可查看静态证据、动态记录与分析限制。",
   export: "报告已就绪，点击下方按钮下载 Markdown 文件。",
 };
-export function instruction(c, question, active) {
+export function instruction(c, question) {
   const pending = ["observing", "ended"].includes(c.phase);
   if (
     pending &&
@@ -263,7 +261,7 @@ export function instruction(c, question, active) {
   )
     return { action: "dynamic", a: "请在观测面板手动确认停止并生成报告。聊天消息不会终止程序。" };
   const requested = command(question, c);
-  const action = nextStep(c, requested, active);
+  const action = nextStep(c, requested);
   if (!action) return;
   if (pending && action === "dynamic")
     return {

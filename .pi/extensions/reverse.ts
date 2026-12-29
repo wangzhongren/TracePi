@@ -885,11 +885,19 @@ export class Workflow {
     }
     return { featureId, round, features };
   }
+  // 选中任务：当前任务直接返回；存档任务直接载入为当前任务（无需重新选择原文件）。
+  // 另一个任务正在观测或等待生成报告时拒绝切换。
+  private focus(id: string): Case {
+    if (this.current?.id === id) return this.current;
+    if (this.pending) throw Error("请先停止当前观测并生成报告。");
+    const c = this.read(id);
+    this.current = c;
+    return c;
+  }
   // 尚未观测时先说出目标：标记为“等待启动”，取得有效快照后才开始观察。
   queueWatch(id: string, rawName: string): { record: Case; watch: Watch } {
     if (this.busy) throw Error("工作台正忙，请稍后再试。");
-    const c = this.read(id);
-    if (this.current?.id !== id) throw Error("只能为当前任务预定观察目标。");
+    const c = this.focus(id);
     if (c.phase === "observing") throw Error("Frida 正在观测中，可直接说出功能目标开始观察。");
     const name = cleanWatchName(rawName);
     const at = new Date().toISOString();
@@ -1426,37 +1434,40 @@ export class Workflow {
     }
     return list.sort((a, b) => b.last - a.last);
   }
-  async analyze(path: string, resume?: Case) {
+  async analyze(path: string) {
     if (this.busy || this.pending) throw Error("请先停止当前观测并生成报告。");
     this.busy = true;
     try {
       const s: Sample = await worker("static", resolve(path));
       if (!s.sections.length || !s.sha || !s.arch) throw Error("静态证据不足。");
-      if (resume && resume.sample.sha !== s.sha)
-        throw Error("文件与原任务不符。请重新选择原始文件或新建分析。");
-      const example = s.path.toLowerCase() === demo.toLowerCase();
-      // 历史任务（包括已生成报告的任务）按原记录恢复：快照、报告、测试与注入数据都保留，可继续观测。
-      const c: Case = resume
-        ? { ...resume, sample: s, example, phase: resume.phase === "observing" ? "ended" : resume.phase }
-        : { id: randomUUID(), created: new Date().toISOString(), chat: [], sample: s, example, phase: "static" };
+      const c: Case = {
+        id: randomUUID(),
+        created: new Date().toISOString(),
+        chat: [],
+        sample: s,
+        example: s.path.toLowerCase() === demo.toLowerCase(),
+        phase: "static",
+      };
       this.current = c;
-      if (!c.example || resume) this.save(c);
+      if (!c.example) this.save(c);
       return c;
     } finally {
       this.busy = false;
     }
   }
-  // 启动或重新启动 Frida 观测。生成报告后任务不会锁定：再次打开「Frida」开关即可在同一任务里继续观测。
+  // 启动或重新启动 Frida 观测。任务不会锁定，也不需要“恢复任务”：
+  // 任何保存的任务（包括服务重启前留下的存档）都可以随时打开「Frida」开关再次运行，
+  // 只要原文件仍在该路径且内容未变（worker 会在启动前重新核对 SHA-256）。
   async observe(id: string, confirmedSha: string, review?: Review) {
-    const c = this.current;
-    if (
-      this.busy ||
-      !c ||
-      c.id !== id ||
-      !["static", "failed", "complete", "ended"].includes(c.phase) ||
-      c.sample.sha !== confirmedSha
-    )
+    if (this.busy) throw Error("工作台正忙，请稍后再试。");
+    let c = this.current?.id === id ? this.current : undefined;
+    if (!c) {
+      if (this.pending) throw Error("请先停止当前观测并生成报告。");
+      c = this.read(id);
+    }
+    if (!["static", "failed", "complete", "ended"].includes(c.phase) || c.sample.sha !== confirmedSha)
       throw Error("需要当前任务的静态结果和匹配的运行确认。");
+    this.current = c;
     this.busy = true;
     try {
       const prior: Case = c;

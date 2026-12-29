@@ -40,7 +40,11 @@ test("modified EXE is refused without emitting an automatic report", async () =>
   assert.equal(existsSync(join(flow.dir, c.id, "report.md")), false);
   const restored = new Workflow(flow.dir);
   assert.equal(restored.read(c.id).report, result.report);
-  await assert.rejects(restored.observe(c.id, c.sample.sha));
+  // 存档任务可直接再次尝试启动 Frida；文件已更改时 worker 仍会拒绝并保留失败原因
+  const retried = await restored.observe(c.id, c.sample.sha);
+  assert.equal(retried.phase, "failed");
+  assert.match(retried.error, /样本已更改/);
+  assert.equal(retried.report, undefined);
 });
 
 test("real Frida stays active across multiple samples and only manual stop writes the report", async (t) => {
@@ -262,6 +266,30 @@ test("localhost checks, direct download, confirmation and saved bytes", async (t
   assert.equal(file.status, 200);
   assert.match(file.headers.get("Content-Disposition"), /^attachment;/);
   assert.equal(await file.text(), readFileSync(join(flow.dir, c.id, "report.md"), "utf8"));
+});
+
+test("archived case reopens Frida directly without reselecting the file", async (t) => {
+  const flow = new Workflow(join(temp, "archived-reopen"));
+  t.after(() => flow.disconnect());
+  const c = await flow.analyze(demo);
+  const started = await flow.observe(c.id, c.sample.sha);
+  assert.equal(started.phase, "observing", started.error);
+  const done = await flow.finish(c.id, true);
+  assert.equal(done.phase, "complete");
+  // 模拟服务重启：新实例没有当前任务，只能从存档读取记录；无需“恢复任务”即可直接再开 Frida
+  const restarted = new Workflow(flow.dir);
+  t.after(() => restarted.disconnect());
+  const archived = restarted.read(c.id);
+  assert.equal(archived.phase, "complete");
+  assert.equal(restarted.current, undefined);
+  const again = await restarted.observe(c.id, archived.sample.sha);
+  assert.equal(again.phase, "observing", again.error);
+  assert.equal(restarted.current.id, c.id);
+  assert.ok(again.dynamic.samples > archived.dynamic.samples);
+  assert.equal(again.report, undefined);
+  const final = await restarted.finish(c.id, true);
+  assert.equal(final.phase, "complete");
+  assert.match(final.report, /\[D2\]/);
 });
 
 test("Pi agent exposes shell and file tools: write, read and powershell round trip", async () => {

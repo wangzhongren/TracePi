@@ -175,9 +175,6 @@ function observationControls() {
   const download = c.report
     ? `<button class="outline preview" data-act="jump" data-target="report-card">${icon("file")}逆向报告</button><button class="icon" data-act="export" title="导出报告" aria-label="导出报告">${icon("download")}</button>`
     : "";
-  if (c.id !== data.active)
-    return `<div class="resume"><p>这是历史任务。重新选择原程序并核对文件后，可继续观测、查看报告或更新测试。</p>
-      <div class="row"><button class="primary" data-act="resume">${icon("refresh")}恢复任务</button>${download}</div></div>`;
   if (c.phase === "complete")
     return `<div class="row status-line"><span class="intro good">${icon("done")}报告已生成 · 任务仍可继续分析</span><span class="spacer"></span>${download}</div>
       ${c.error ? `<p class="bad">上次启动失败：${esc(c.error)}</p>` : ""}
@@ -260,28 +257,22 @@ function switchHtml(id, label, checked, disabled, title) {
 }
 function fridaSwitch() {
   const on = live();
-  const canStart = !!c && c.id === data.active && ["static", "failed", "complete", "ended"].includes(c.phase);
+  const canStart = !!c && ["static", "failed", "complete", "ended"].includes(c.phase);
   const disabled = !on && !canStart;
   const title = !c
     ? "请先选择程序"
     : on
       ? "关闭：停止 Frida 观测并生成报告（默认保留程序运行）"
-      : c.id !== data.active
-        ? "历史任务需先恢复后才能启动 Frida"
-        : c.phase === "complete"
-          ? "重新打开：再次确认运行并启动 Frida，在同一任务里继续观测"
-          : c.phase === "ended"
-            ? "重新打开：再次确认运行并启动 Frida"
-            : "打开并确认后：用 Frida Spawn 在本机运行程序（无沙箱）";
+      : c.phase === "complete"
+        ? "重新打开：再次确认运行并启动 Frida，在同一任务里继续观测"
+        : c.phase === "ended"
+          ? "重新打开：再次确认运行并启动 Frida"
+          : "打开并确认后：用 Frida Spawn 在本机运行程序（无沙箱）";
   return switchHtml("frida-switch", "Frida", on, disabled, title);
 }
 function fridaConfirm() {
   if (!c || !s) return;
   if (live()) return openPanel("dynamic-card");
-  if (c.id !== data.active) {
-    openPanel();
-    return toast("这是历史任务，请先点击「恢复任务」后再启动 Frida。");
-  }
   if (!["static", "failed", "complete", "ended"].includes(c.phase)) return;
   const previous = chat.findLast((t) => t.q && !t.action && !t.error)?.q ?? "";
   const again = c.phase === "complete" || c.phase === "ended";
@@ -359,8 +350,7 @@ function dynamic() {
       head +
       `<div class="text">${c.error ? '<p class="bad">观测未完成 · ' + esc(c.error) + "</p>" : ""}
     <p>验证主模块的运行架构和映像大小，并确认哪些静态导入库出现在运行时模块列表中。</p>
-    <p>Frida 以 Spawn 方式启动所选程序。观测期间可以操作程序和连续提问。停止观测后才生成报告。</p>
-    ${c.id !== data.active ? "<p>当前为存档。重新选择同一文件后才能执行新的观测。</p>" : ""}</div></section>`
+    <p>Frida 以 Spawn 方式启动所选程序。观测期间可以操作程序和连续提问。停止观测后才生成报告。</p></div></section>`
     );
   return (
     head +
@@ -724,7 +714,6 @@ function showChat() {
     report: "查看报告",
     export: "下载 Markdown",
     pick: "选择文件",
-    resume: "恢复任务",
     settings: "配置模型",
     watch: "查看功能观察",
   };
@@ -736,10 +725,8 @@ function showChat() {
         (time
           ? "　" + new Date(time).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
           : "");
-      if (action === "run" || action === "resume") {
-        if (c.dynamic && c.phase !== "complete") action = "dynamic";
-        else if (action === "run" && c.id !== data.active) action = "resume";
-      }
+      if (action === "run" || action === "resume")
+        action = c.dynamic && c.phase !== "complete" ? "dynamic" : "run";
       const button = labels[action]
         ? `<button class="chat-cta" data-act="chatstep" data-step="${action}">${labels[action]} ${icon("arrow")}</button>`
         : "";
@@ -1228,10 +1215,6 @@ document.addEventListener("click", async (e) => {
     b.disabled = false;
     return;
   }
-  if (a === "resume") {
-    await task("请重新选择原程序，工作台会核对样本…", async () => load(await api("resume", { id: c.id })));
-    return;
-  }
   if (a === "new" || a === "demo" || a === "history") {
     const op = a === "new" ? "pick" : a === "demo" ? "demo" : "state";
     await task(op === "pick" ? "请选择本机 EXE，随后将自动进行静态分析…" : "正在读取分析记录…", async () =>
@@ -1252,7 +1235,7 @@ document.addEventListener("click", async (e) => {
     row.scrollIntoView({ block: "nearest" });
     b.classList.add("focus");
   } else if (a === "frida-start") {
-    if (!c || c.id !== data.active || !["static", "failed", "complete", "ended"].includes(c.phase)) {
+    if (!c || !["static", "failed", "complete", "ended"].includes(c.phase)) {
       modal.close();
       return;
     }

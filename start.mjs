@@ -527,13 +527,11 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
         case "probe":
           return settings.probe(a.config);
         case "demo":
-        case "resume":
         case "pick": {
           if (flow.pending) throw Error("请先停止当前观测并生成报告。");
-          const resume = a.op === "resume" ? flow.read(a.id) : undefined;
-          const path = a.op === "demo" || resume?.example ? demo : await worker("pick");
+          const path = a.op === "demo" ? demo : await worker("pick");
           if (!path) return { cancelled: true };
-          const c = await flow.analyze(path, resume);
+          const c = await flow.analyze(path);
           selectedId = c.id;
           return state(c);
         }
@@ -590,11 +588,10 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
           if (typeof a.question !== "string" || !a.question.trim() || a.question.length > 4000)
             throw Error("问题长度应为 1–4000 个字符。");
           const q = a.question.trim(),
-            model = a.model || "",
-            active = flow.current?.id === c.id;
+            model = a.model || "";
           if (model && (!validModel(model) || model !== settings.data.active))
             throw Error("模型已切换，请刷新页面后继续。");
-          let reply = instruction(c, q, active),
+          let reply = instruction(c, q),
             source = "工作台";
           let patch;
           if (!reply) {
@@ -612,7 +609,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
               reply = {
                 a: turn.answer,
                 recording: turn.recording,
-                action: model ? nextStep(c, pi.suggestion, active) : undefined,
+                action: model ? nextStep(c, pi.suggestion) : undefined,
               };
             }
           }

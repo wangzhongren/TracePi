@@ -467,6 +467,23 @@ test("watch lifecycle: baseline, revisions, retest rounds, target switch, comple
   await assert.rejects(flow.startWatch(c.id, "其他"), /正在运行时/);
 });
 
+test("archived tasks can queue a watch target without a resume step", () => {
+  const sample = makeSample();
+  const id = randomUUID();
+  const base = makeCase(id, sample);
+  const c = { ...base, phase: "complete", dynamic: { ...base.dynamic, status: "terminated" } };
+  const dir = join(temp, "archived-queue");
+  mkdirSync(join(dir, id), { recursive: true });
+  writeFileSync(join(dir, id, "case.json"), JSON.stringify(c));
+  const flow = new Workflow(dir);
+  assert.equal(flow.current, undefined);
+  const queued = flow.queueWatch(id, "导出 PDF");
+  assert.equal(queued.watch.status, "pending");
+  assert.equal(queued.record.phase, "complete");
+  assert.equal(flow.current.id, id);
+  assert.equal(JSON.parse(readFileSync(join(dir, id, "case.json"), "utf8")).watches[0].name, "导出 PDF");
+});
+
 test("auto assessment is bound to task, watch, revision and model; briefs exclude paths, PIDs, digests, manual docs and calls", async () => {
   const sample = makeSample();
   const c = makeCase(randomUUID(), sample);
