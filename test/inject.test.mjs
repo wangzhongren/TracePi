@@ -441,7 +441,7 @@ test("thinking level API stores the preference and passes it to the provider", a
   };
 
   const initial = await send("state");
-  assert.deepEqual(initial.thinking, { level: "off", effective: "off", levels: [] });
+  assert.deepEqual(initial.thinking, { level: "max", effective: "off", levels: [] });
   await assert.rejects(send("thinking", { level: "extreme" }), /无效的思考强度/);
 
   const { record } = await send("demo");
@@ -449,9 +449,17 @@ test("thinking level API stores the preference and passes it to the provider", a
     config: { kind: "anthropic", name: "fixture", baseUrl },
   });
   assert.equal(saved.active, "custom:anthropic");
-  assert.equal(saved.thinking, "off");
+  // 默认思考强度为最高档；模型不支持的档位会被钳制到该模型支持的最高级别
+  assert.equal(saved.thinking, "max");
   assert.ok(saved.thinkingInfo.levels.includes("high"));
-  assert.equal(saved.thinkingInfo.effective, "off");
+  assert.equal(saved.thinkingInfo.levels.includes("max"), false);
+  assert.equal(saved.thinkingInfo.effective, "high");
+
+  // 未手动选择前即按默认最高强度发送请求
+  await send("ask", { id: record.id, model: saved.active, question: "默认思考强度检查" });
+  const byDefault = calls.at(-1).body;
+  assert.equal(byDefault.thinking?.type, "enabled");
+  assert.ok(byDefault.thinking?.budget_tokens > 0);
 
   const set = await send("thinking", { level: "high" });
   assert.equal(set.settings.thinking, "high");

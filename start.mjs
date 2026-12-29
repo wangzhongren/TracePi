@@ -22,7 +22,7 @@ import {
   featureMarkdown,
   AGENT_TOOLS,
 } from "./.pi/extensions/reverse.ts";
-import { ModelSettings } from "./models.mjs";
+import { ModelSettings, DEFAULT_THINKING } from "./models.mjs";
 import { recordTurn } from "./recorder.mjs";
 import { dialogue, promptFor, instruction, localReply, nextStep, watchIntent, rulePrompt } from "./conversation.mjs";
 import {
@@ -108,7 +108,7 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
     resourceLoader: loader,
     sessionManager: SessionManager.inMemory(),
     tools: [...AGENT_TOOLS],
-    thinkingLevel: "off",
+    thinkingLevel: DEFAULT_THINKING,
   });
   if (extensionsResult.errors.length) throw Error(extensionsResult.errors[0].error);
   await session.bindExtensions({});
@@ -151,14 +151,14 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
     async ask(c, question, model, mode = "chat") {
       suggestion = undefined;
       const custom = model.startsWith("custom:")
-        ? await settings.install(session.modelRuntime, model.slice(7), (settings.data.thinking || "off") !== "off")
+        ? await settings.install(session.modelRuntime, model.slice(7), (settings.data.thinking || DEFAULT_THINKING) !== "off")
         : null;
       const choice = custom?.choice ?? available.find((m) => key(m) === model);
       if (!choice) throw Error("请在模型设置中配置可用的服务。");
       session.agent.reset();
       prior = mode === "chat" ? dialogue(c, choice) : [];
       await session.setModel(choice);
-      session.setThinkingLevel(settings.data.thinking || "off");
+      session.setThinkingLevel(settings.data.thinking || DEFAULT_THINKING);
       selected = c;
       // shell 命令与多步工具调用需要更长的整体时限。
       const timeout = setTimeout(() => void session.abort(), 180000);
@@ -207,7 +207,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
     return run;
   };
   const thinkingInfo = () => {
-    const level = settings.data.thinking || "off";
+    const level = settings.data.thinking || DEFAULT_THINKING;
     const active = settings.data.active || "";
     return { level, effective: pi.clampThinking(active, level), levels: pi.thinking(active) };
   };

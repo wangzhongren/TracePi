@@ -188,13 +188,15 @@ function provider(profile, reasoning = false) {
 }
 const tag = (kind) => "custom:" + kind;
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+// 默认思考强度为最高档；当前模型不支持“最高”时，clampThinkingLevel 会取该模型支持的最高级别。
+export const DEFAULT_THINKING = "max";
 export class ModelSettings {
   constructor(dir) {
     this.path = join(dir, "models.json");
     this.data = existsSync(this.path)
       ? JSON.parse(readFileSync(this.path, "utf8"))
-      : { active: "", profiles: {}, thinking: "off" };
-    if (!THINKING_LEVELS.includes(this.data.thinking)) this.data.thinking = "off";
+      : { active: "", profiles: {}, thinking: DEFAULT_THINKING };
+    if (!THINKING_LEVELS.includes(this.data.thinking)) this.data.thinking = DEFAULT_THINKING;
     if (!this.data.profiles) this.data.profiles = {};
   }
   publicInfo() {
@@ -202,7 +204,7 @@ export class ModelSettings {
     for (const [kind, value] of Object.entries(this.data.profiles)) {
       profiles[kind] = { baseUrl: value.baseUrl, name: value.name, hasKey: !!value.sealed };
     }
-    return { active: this.data.active, profiles, thinking: this.data.thinking || "off" };
+    return { active: this.data.active, profiles, thinking: this.data.thinking || DEFAULT_THINKING };
   }
   setThinking(level) {
     if (!THINKING_LEVELS.includes(level)) throw Error("无效的思考强度。");
@@ -242,7 +244,7 @@ export class ModelSettings {
       profiles[p.kind] = { kind: p.kind, name: p.name, baseUrl: p.baseUrl, sealed };
       active = tag(p.kind);
     } else if (active !== "" && !builtins.includes(active)) throw Error("请重新选择模型。");
-    this.write({ active, profiles, thinking: this.data.thinking || "off" });
+    this.write({ active, profiles, thinking: this.data.thinking || DEFAULT_THINKING });
     return this.publicInfo();
   }
   async probe(input) {
