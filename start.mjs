@@ -55,7 +55,7 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
     noThemes: true,
     noPromptTemplates: true,
     disabledBuiltinExtensions: ["mcp", "codemode"],
-    additionalSkillPaths: [join(root, ".pi", "skills", "reverse")],
+    additionalSkillPaths: [join(root, ".pi", "skills", "reverse"), join(root, ".pi", "skills", "inject")],
     extensionFactories: [
       (pi) => {
         register(
@@ -74,8 +74,8 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
             for (const part of message.content)
               if (part.type === "text")
                 part.text = part.text.replace(
-                  /^<skill name="reverse" location="[^"]+">\nReferences are relative to [^\n]+\n/,
-                  '<skill name="reverse">\n',
+                  /^<skill name="(reverse|inject)" location="[^"]+">\nReferences are relative to [^\n]+\n/,
+                  '<skill name="$1">\n',
                 );
           }
           // Pi also rebuilds the transcript from SessionManager. Only the current
@@ -99,10 +99,12 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
       },
     ],
     systemPrompt:
-      "你是 TracePi 的 Windows 程序分析助手。你可以使用文件工具（read、grep、find、ls 查询文件，write、edit 创建或修改文件）和命令工具（bash、powershell）执行 shell 命令（包括运行脚本、删除文件等），也可以调用 reverse_evidence 获取当前任务的静态分析、运行快照、功能观察和测试记录，并在 Frida 运行期间通过 frida_inject 注入脚本回传运行时数据。只依据实际观测到的证据回答，推断需标注，证据不足时明确说明。使用中文纯文本，简明解释结论及其限制。",
+      "你是 TracePi 的 Windows 程序分析助手。工作台有两个助手页签：分析助手（由用户消息中的 /skill:reverse 指令开始）负责静态研究、Frida 调试验证、功能观察和报告；注入助手（由 /skill:inject 指令开始）负责编写 Frida 注入脚本与控制面板、维护 MinHook 打包会话（把选中的 Frida 脚本转换为 native 运行时钩子并用 packager 编译为带 WebSocket 服务的 TracePiHooks.dll）。按当前消息对应的技能约束工作，不要混淆两个助手的职责。你拥有完整的 shell 能力（bash、powershell）和文件读写工具（read、grep、find、ls、write、edit），可以执行任意命令、编写并运行脚本（项目 .venv 已安装 pefile、capstone、frida，可通过 .venv/Scripts/python.exe -I 调用）。静态研究可以直接运行项目根目录的 .venv/Scripts/python.exe -I worker.py <peinfo|strings|functions|disasm|xrefs> \"<样本路径>\" '<JSON参数>'（PowerShell 中用 .\\.venv\\Scripts\\python.exe；PE/编译信息、字符串搜索、函数列表、反汇编、交叉引用，JSON 可传 file 研究同目录伴随 DLL），也可以自行编写 Python 或 shell 脚本做更深入的分析。也可以调用 reverse_evidence 获取当前任务的静态分析、运行快照、功能观察和测试记录，并在 Frida 运行期间通过 frida_inject 注入脚本调试和验证运行时数据。分析程序时先用静态研究（导入导出、字符串、函数与汇编、伴随 DLL、交叉引用）形成具体假设，再用 Frida 调试验证；不要把 Frida 当作跳过静态分析的手段。只依据实际观测到的证据回答，推断需标注，证据不足时明确说明。用户可能在对话中附带截图或图片，模型支持图片输入时结合图片内容回答。使用中文纯文本，简明解释结论及其限制。",
   });
   await loader.reload();
-  if (!loader.getSkills().skills.some((s) => s.name === "reverse")) throw Error("reverse Skill 加载失败");
+  const skillNames = new Set(loader.getSkills().skills.map((s) => s.name));
+  if (!skillNames.has("reverse")) throw Error("reverse Skill 加载失败");
+  if (!skillNames.has("inject")) throw Error("inject Skill 加载失败");
   const { session, extensionsResult } = await createAgentSession({
     cwd: root,
     settingsManager,
@@ -149,7 +151,7 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
     },
     // mode: "chat" (default) keeps dialogue history and recording instructions;
     // "rule" / "tests" / "assess" are task-directed data requests without history.
-    async ask(c, question, model, mode = "chat") {
+    async ask(c, question, model, mode = "chat", onEvent, meta, images, assistant = "analysis") {
       suggestion = undefined;
       const custom = model.startsWith("custom:")
         ? await settings.install(session.modelRuntime, model.slice(7), (settings.data.thinking || DEFAULT_THINKING) !== "off")
@@ -157,23 +159,56 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
       const choice = custom?.choice ?? available.find((m) => key(m) === model);
       if (!choice) throw Error("请在模型设置中配置可用的服务。");
       session.agent.reset();
-      prior = mode === "chat" ? dialogue(c, choice) : [];
+      prior = mode === "chat" ? dialogue(c, choice, assistant) : [];
       await session.setModel(choice);
       session.setThinkingLevel(settings.data.thinking || DEFAULT_THINKING);
       selected = c;
-      // shell 命令与多步工具调用需要更长的整体时限。
-      const timeout = setTimeout(() => void session.abort(), 180000);
+      // 流式事件：把模型输出的增量实时交给调用方；看门狗在每次事件时重置，长回答不会因总时长被中断。
+      // 思考内容即使不流式也要收集到 meta.thinking，随对话保存供页面折叠查看。
+      let thinkingText = "";
+      let timeout;
+      const arm = () => {
+        clearTimeout(timeout);
+        timeout = setTimeout(() => void session.abort(), 180000);
+      };
+      const unsubscribe = session.subscribe((event) => {
+        arm();
+        if (mode !== "chat") return;
+        try {
+          if (event.type === "message_start") {
+            if (onEvent && event.message?.role === "assistant") onEvent({ type: "message_start" });
+          } else if (event.type === "message_update") {
+            const inner = event.assistantMessageEvent;
+            if (inner?.type === "thinking_delta" && inner.delta) {
+              thinkingText += inner.delta;
+              if (onEvent) onEvent({ type: "thinking", delta: inner.delta });
+            } else if (onEvent && inner?.type === "text_delta" && inner.delta) {
+              onEvent({ type: "text", delta: inner.delta });
+            }
+          } else if (onEvent && event.type === "tool_execution_start") {
+            onEvent({ type: "tool_start", name: event.toolName });
+          } else if (onEvent && event.type === "tool_execution_end") {
+            onEvent({ type: "tool_end", name: event.toolName, isError: !!event.isError });
+          }
+        } catch {}
+      });
+      arm();
       try {
-        await session.prompt(promptFor(c, question, mode));
+        await session.prompt(
+          promptFor(c, question, mode, assistant),
+          Array.isArray(images) && images.length ? { images } : undefined,
+        );
         const last = session.messages.at(-1);
         if (last?.role !== "assistant" || last.stopReason === "error" || last.stopReason === "aborted")
           throw Error("模型请求失败或超时，请检查 Pi 的模型连接。");
         const answer = session.getLastAssistantText();
         if (!answer) throw Error("没有收到模型回答。");
+        if (meta) meta.thinking = thinkingText;
         return custom ? custom.redact(answer) : answer;
       } catch {
         throw Error(custom?.failure() ?? "模型请求失败或超时，请检查 Pi 的模型连接。");
       } finally {
+        unsubscribe();
         clearTimeout(timeout);
         prior = [];
         selected = undefined;
@@ -285,8 +320,8 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
     busy = false;
   // All model requests share one Pi session: run them strictly one at a time.
   let modelChain = Promise.resolve();
-  const askModel = (c, question, model, mode = "chat") => {
-    const run = modelChain.then(() => pi.ask(c, question, model, mode));
+  const askModel = (c, question, model, mode = "chat", onEvent, meta, images, assistant = "analysis") => {
+    const run = modelChain.then(() => pi.ask(c, question, model, mode, onEvent, meta, images, assistant));
     modelChain = run.then(
       () => undefined,
       () => undefined,
@@ -310,6 +345,19 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
     preferred: pi.preferred,
     elevated,
     demo: existsSync(demo),
+  });
+  // 工作台实时更新（SSE 推送与 poll 回退共用）：观测快照、功能观察与注入事件（含流式日志、控制面板）。
+  const livePayload = (c) => ({
+    id: c.id,
+    phase: c.phase,
+    dynamic: c.dynamic,
+    comparison: compare(c),
+    watches: c.watches,
+    idle: c.idle,
+    watch: watchSummary(c),
+    autoReview: c.autoReview,
+    injections: c.injections ?? null,
+    packaging: c.packaging ?? null,
   });
 
   // 第二阶段：根据对话意图驱动的观察规则请求。每次请求绑定任务、观察编号、规则版本与采样截止编号。
@@ -577,7 +625,132 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
     return true;
   }
 
-  async function action(a) {
+  async function askAction(a, emit) {
+    const c = await flow.refresh(a.id);
+    if (typeof a.question !== "string" && a.question !== undefined) throw Error("问题长度应为 1–4000 个字符。");
+    const questionText = typeof a.question === "string" ? a.question : "";
+    if (questionText.length > 4000) throw Error("问题长度应为 1–4000 个字符。");
+    const rawImages = Array.isArray(a.images) ? a.images : [];
+    if (rawImages.length > 4) throw Error("每条消息最多附带 4 张图片。");
+    const images = rawImages.map((item) => {
+      const mimeType = ({ "image/png": "image/png", "image/jpeg": "image/jpeg", "image/webp": "image/webp", "image/gif": "image/gif" })[
+        item?.mimeType
+      ];
+      if (!mimeType) throw Error("仅支持 PNG、JPEG、WebP、GIF 图片。");
+      const data = typeof item?.data === "string" ? item.data.replace(/^data:[^;]+;base64,/, "").trim() : "";
+      if (!data || !/^[A-Za-z0-9+/=\s]+$/.test(data)) throw Error("图片数据无效。");
+      const bytes = Buffer.from(data, "base64");
+      if (!bytes.length) throw Error("图片数据无效。");
+      if (bytes.length > 8 * 1024 * 1024) throw Error("单张图片不能超过 8 MB。");
+      return {
+        data: bytes.toString("base64"),
+        mimeType,
+        name: typeof item?.name === "string" && item.name.trim() ? item.name.trim().slice(0, 120) : "图片",
+      };
+    });
+    if (!questionText.trim() && !images.length) throw Error("问题长度应为 1–4000 个字符。");
+    const q = questionText.trim() || "请查看图片",
+      model = a.model || "";
+    const assistant = a.assistant === "inject" ? "inject" : "analysis";
+    if (model && (!validModel(model) || model !== settings.data.active))
+      throw Error("模型已切换，请刷新页面后继续。");
+    let reply = null,
+      source = "工作台";
+    let patch;
+    if (assistant === "inject") {
+      if (!model) throw Error("注入助手需要先连接模型，请先在模型设置中配置并连接服务。");
+      source = modelLabel(model);
+      const meta = {};
+      const answer = await askModel(
+        c,
+        q,
+        model,
+        "chat",
+        emit,
+        meta,
+        images.map((im) => ({ type: "image", data: im.data, mimeType: im.mimeType })),
+        "inject",
+      );
+      const savedImages = images.length
+        ? images.map((im) => flow.saveImage(c.id, im.data, im.mimeType, im.name))
+        : undefined;
+      reply = {
+        a: answer,
+        ...(meta.thinking?.trim() ? { thinking: meta.thinking } : {}),
+        ...(savedImages?.length ? { images: savedImages } : {}),
+      };
+    } else {
+      reply = images.length ? null : instruction(c, q);
+      if (!reply) {
+        const intent = images.length ? null : watchIntent(q, c);
+        if (intent) {
+          const out = await handleWatchIntent(q, c, intent, model);
+          reply = { a: out.a, action: "watch" };
+          source = out.source || "工作台";
+        } else {
+          if (images.length && !model) throw Error("发送图片需要先连接支持图片输入的模型。");
+          source = model ? modelLabel(model) : "本地问答";
+          const meta = {};
+          const answer = model
+            ? await askModel(
+                c,
+                q,
+                model,
+                "chat",
+                emit,
+                meta,
+                images.map((im) => ({ type: "image", data: im.data, mimeType: im.mimeType })),
+              )
+            : localReply(flow.read(a.id), q);
+          const savedImages = images.length
+            ? images.map((im) => flow.saveImage(c.id, im.data, im.mimeType, im.name))
+            : undefined;
+          const answerRecord = flow.read(a.id);
+          const turn = recordTurn(answerRecord, q, answer, !!model, Date.now(), answerRecord.dynamic);
+          patch = turn.patch;
+          reply = {
+            a: turn.answer,
+            recording: turn.recording,
+            action: model ? nextStep(c, pi.suggestion) : undefined,
+            ...(meta.thinking?.trim() ? { thinking: meta.thinking } : {}),
+            ...(savedImages?.length ? { images: savedImages } : {}),
+          };
+        }
+      }
+    }
+    const item = {
+      q,
+      ...reply,
+      ...(assistant === "inject" ? { assistant: "inject" } : {}),
+      source,
+      phase: c.phase,
+      time: Date.now(),
+    };
+    const latest = flow.read(a.id);
+    const record = flow.saveChat({ ...latest, ...patch }, [...(latest.chat ?? []), item]);
+    const watch = watchSummary(record);
+    if (assistant !== "inject") void maybeAutoReview();
+    return {
+      ...patch,
+      record,
+      chat: record.chat,
+      answer: item.a,
+      action: item.action,
+      phase: record.phase,
+      dynamic: record.dynamic,
+      comparison: compare(record),
+      watches: record.watches,
+      idle: record.idle,
+      watch,
+      autoReview: record.autoReview,
+      features: record.features,
+      calls: record.calls,
+      injections: record.injections ?? null,
+      packaging: record.packaging ?? null,
+    };
+  }
+
+  async function action(a, emit) {
     if (a.op === "state") {
       if (flow.pending && a.id && a.id !== flow.current.id) throw Error("请先停止当前观测并生成报告。");
       if (flow.pending) selectedId = flow.current.id;
@@ -587,16 +760,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
     }
     if (a.op === "poll") {
       const c = await flow.refresh(a.id);
-      return {
-        phase: c.phase,
-        dynamic: c.dynamic,
-        comparison: compare(c),
-        watches: c.watches,
-        idle: c.idle,
-        watch: watchSummary(c),
-        autoReview: c.autoReview,
-        injections: c.injections ?? null,
-      };
+      return livePayload(c);
     }
     if (busy) throw Error("工作台正忙，请稍后再试。");
     busy = true;
@@ -672,6 +836,9 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
           selectedId = c.id;
           return state(c);
         }
+        case "panel-trigger": {
+          return await flow.triggerScript(a.id, a.script, a.action);
+        }
         case "auto-review": {
           if (typeof a.enabled !== "boolean") throw Error("参数无效。");
           if (flow.current?.id !== a.id) throw Error("只能为正在观测的活动任务开启自动研判。");
@@ -693,61 +860,15 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
         }
         case "calls":
           return { calls: flow.addCalls(a.id, a.rows, a.imported === true) };
-        case "clear":
-          return { chat: flow.saveChat(flow.read(a.id), []).chat };
-        case "ask": {
-          const c = await flow.refresh(a.id);
-          if (typeof a.question !== "string" || !a.question.trim() || a.question.length > 4000)
-            throw Error("问题长度应为 1–4000 个字符。");
-          const q = a.question.trim(),
-            model = a.model || "";
-          if (model && (!validModel(model) || model !== settings.data.active))
-            throw Error("模型已切换，请刷新页面后继续。");
-          let reply = instruction(c, q),
-            source = "工作台";
-          let patch;
-          if (!reply) {
-            const intent = watchIntent(q, c);
-            if (intent) {
-              const out = await handleWatchIntent(q, c, intent, model);
-              reply = { a: out.a, action: "watch" };
-              source = out.source || "工作台";
-            } else {
-              source = model ? modelLabel(model) : "本地问答";
-              const answer = model ? await askModel(c, q, model, "chat") : localReply(flow.read(a.id), q);
-              const answerRecord = flow.read(a.id);
-              const turn = recordTurn(answerRecord, q, answer, !!model, Date.now(), answerRecord.dynamic);
-              patch = turn.patch;
-              reply = {
-                a: turn.answer,
-                recording: turn.recording,
-                action: model ? nextStep(c, pi.suggestion) : undefined,
-              };
-            }
-          }
-          const item = { q, ...reply, source, phase: c.phase, time: Date.now() };
-          const latest = flow.read(a.id);
-          const record = flow.saveChat({ ...latest, ...patch }, [...(latest.chat ?? []), item]);
-          const watch = watchSummary(record);
-          void maybeAutoReview();
-          return {
-            ...patch,
-            record,
-            chat: record.chat,
-            answer: item.a,
-            action: item.action,
-            phase: record.phase,
-            dynamic: record.dynamic,
-            comparison: compare(record),
-            watches: record.watches,
-            idle: record.idle,
-            watch,
-            autoReview: record.autoReview,
-            features: record.features,
-            calls: record.calls,
-            injections: record.injections ?? null,
-          };
+        case "clear": {
+          const c = flow.read(a.id);
+          if (a.assistant === undefined) return { chat: flow.saveChat(c, []).chat };
+          const clearInject = a.assistant === "inject";
+          const kept = (c.chat ?? []).filter((t) => (clearInject ? t.assistant !== "inject" : t.assistant === "inject"));
+          return { chat: flow.saveChat(c, kept).chat };
         }
+        case "ask":
+          return await askAction(a, emit);
         case "tests-generate": {
           const c = flow.read(a.id);
           const ready = testReadiness(c);
@@ -785,6 +906,23 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
           const key = issueTestKey(c.id);
           return { url: origin + "/test/" + c.id + "?key=" + key, key };
         }
+        case "package-start": {
+          if (!a.model || !validModel(a.model) || a.model !== settings.data.active)
+            throw Error("开启打包会话需要先连接模型并保持当前模型设置。");
+          const result = await flow.startPackaging(
+            a.id,
+            { scripts: a.scripts, port: a.port },
+            {
+              model: modelLabel(a.model),
+              ask: (record, prompt) => askModel(record, prompt, a.model, "package"),
+            },
+          );
+          return state(result.record);
+        }
+        case "package-build": {
+          const result = await flow.rebuildPackage(a.id);
+          return state(result.record);
+        }
         default:
           throw Error("未知操作");
       }
@@ -795,6 +933,19 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
 
   let stream;
   const pushTest = (caseId) => stream?.publish(caseId);
+  // 工作台实时流（SSE）：采样、阶段变化和脚本回传日志在产生时立即推送，不再依赖页面轮询。
+  const liveClients = new Set();
+  const unsubscribeLive = flow.subscribe((c) => {
+    if (!liveClients.size) return;
+    let frame = "";
+    for (const client of liveClients) {
+      if (client.caseId !== c.id) continue;
+      if (!frame) frame = "data: " + JSON.stringify(livePayload(c)) + "\n\n";
+      try {
+        client.res.write(frame);
+      } catch {}
+    }
+  });
   const server = createServer(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -821,6 +972,24 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
         });
         return res.end(c.report);
       }
+      // MinHook 打包产物下载：仅同源工作台可读取 cases/<任务>/package/TracePiHooks.dll。
+      const packageDll = /^\/package\/([a-f0-9-]{36})\.dll$/.exec(pathname);
+      if (req.method === "GET" && packageDll) {
+        if (req.headers["sec-fetch-site"] !== "same-origin") return fail(403, "请从本地工作台下载");
+        const c = flow.read(packageDll[1]);
+        const pkg = c.packaging;
+        if (!pkg || pkg.status !== "ready" || !pkg.dllFile || !/^[A-Za-z0-9_.-]+\.dll$/.test(pkg.dllFile))
+          return fail(409, "打包会话尚未生成可下载的 DLL");
+        const file = join(flow.dir, c.id, pkg.dir, pkg.dllFile);
+        if (!existsSync(file)) return fail(404, "DLL 文件不存在，请重新编译");
+        const bytes = readFileSync(file);
+        res.writeHead(200, {
+          "Content-Type": "application/vnd.microsoft.portable-executable",
+          "Content-Disposition": 'attachment; filename="TracePiHooks-' + c.id.slice(0, 8) + "-" + pkg.arch + '.dll"',
+          "Content-Length": bytes.length,
+        });
+        return res.end(bytes);
+      }
       // 第四阶段：独立测试页与只读结果数据（需任务访问凭据）。
       const page = /^\/test\/([a-f0-9-]{36})$/.exec(pathname);
       if (req.method === "GET" && page) {
@@ -846,6 +1015,53 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         return res.end(JSON.stringify(testPagePayload(c)));
       }
+      // 工作台实时更新流（SSE）：同源页面携带本地令牌订阅当前任务。
+      if (req.method === "GET" && pathname === "/events") {
+        if (query.get("token") !== token) return fail(403, "请从本地工作台操作");
+        const site = req.headers["sec-fetch-site"];
+        if (site && !["same-origin", "none"].includes(String(site))) return fail(403, "请从本地工作台操作");
+        const caseId = query.get("case") || "";
+        if (!/^[a-f0-9-]{36}$/.test(caseId)) return fail(400, "无效任务");
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-store",
+          Connection: "keep-alive",
+        });
+        res.write("retry: 2000\n\n");
+        const client = { caseId, res };
+        liveClients.add(client);
+        const heartbeat = setInterval(() => {
+          try {
+            res.write(": ping\n\n");
+          } catch {}
+        }, 15000);
+        heartbeat.unref?.();
+        req.on("close", () => {
+          clearInterval(heartbeat);
+          liveClients.delete(client);
+        });
+        const active = flow.current?.id === caseId ? flow.current : undefined;
+        if (active) res.write("data: " + JSON.stringify(livePayload(active)) + "\n\n");
+        return;
+      }
+      // 对话中发送的图片：仅同源工作台凭本地令牌读取 cases/<任务>/images/ 下的文件。
+      const image = /^\/image\/([a-f0-9-]{36})\/([a-f0-9-]{36}\.(?:png|jpg|webp|gif))$/.exec(pathname);
+      if (req.method === "GET" && image) {
+        if (query.get("token") !== token) return fail(403, "请从本地工作台查看图片");
+        const site = req.headers["sec-fetch-site"];
+        if (site && !["same-origin", "none"].includes(String(site))) return fail(403, "请从本地工作台查看图片");
+        const file = join(flow.dir, image[1], "images", image[2]);
+        if (!existsSync(file)) return fail(404, "图片不存在");
+        const type = { png: "image/png", jpg: "image/jpeg", webp: "image/webp", gif: "image/gif" }[image[2].split(".").pop()];
+        res.writeHead(200, { "Content-Type": type, "Cache-Control": "private, max-age=3600" });
+        return res.end(readFileSync(file));
+      }
+      // 前端 Markdown 渲染库（marked，显式依赖，仅本地提供）。
+      if (req.method === "GET" && pathname === "/marked.esm.js") {
+        const content = readFileSync(join(root, "node_modules", "marked", "lib", "marked.esm.js"), "utf8");
+        res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" });
+        return res.end(content);
+      }
       if (
         req.method === "GET" &&
         ["/", "/style.css", "/ui.js", "/records.js", "/logo.svg", "/testpage.js", "/testpage.css"].includes(pathname)
@@ -870,13 +1086,41 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
       req.setEncoding("utf8");
       for await (const part of req) {
         raw += part;
-        if (raw.length > 512 * 1024) return fail(413, "请求过长，请分批导入。");
+        if (raw.length > 48 * 1024 * 1024) return fail(413, "请求过长，请减少图片或分批导入。");
       }
+      // 普通接口保持 512 KB 上限；带图片的 ask 允许最多 4 张（base64 体积更大）。
       let payload;
       try {
         payload = JSON.parse(raw);
       } catch {
         return fail(400, "请求格式错误。");
+      }
+      if (raw.length > 512 * 1024 && payload.op !== "ask") return fail(413, "请求过长，请分批导入。");
+      // 模型对话的流式返回：按行推送 NDJSON 增量（text/thinking/tool_*），最后一行是 result 或 error。
+      if (payload.op === "ask" && payload.stream === true) {
+        res.writeHead(200, {
+          "Content-Type": "application/x-ndjson; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Accel-Buffering": "no",
+        });
+        res.flushHeaders?.();
+        const emit = (event) => {
+          if (res.writableEnded || res.destroyed) return;
+          try {
+            res.write(JSON.stringify(event) + "\n");
+          } catch {}
+        };
+        try {
+          emit({ type: "result", result: await action(payload, emit) });
+        } catch (e) {
+          const message = String(e.message);
+          emit({
+            type: "error",
+            error: (message.startsWith("Command failed") ? "操作中断或超时，请检查 Python 环境。" : message).slice(0, 300),
+          });
+        }
+        res.end();
+        return;
       }
       const data = await action(payload);
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
@@ -904,6 +1148,13 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
   server.once("close", () => {
     samplerClosed = true;
     if (sampleTimer) clearInterval(sampleTimer);
+    unsubscribeLive();
+    for (const client of liveClients) {
+      try {
+        client.res.end();
+      } catch {}
+    }
+    liveClients.clear();
     stream?.close();
     flow.disconnect();
   });

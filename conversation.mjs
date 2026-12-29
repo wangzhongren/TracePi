@@ -4,11 +4,13 @@ import { ruleView, watchSummary, watchBrief } from "./watch.ts";
 
 // The case file is authoritative. Reconstruct plain dialogue, never replay tool calls,
 // tool outputs or provider-specific reasoning from an earlier sample or model.
-export function dialogue(c, model) {
+export function dialogue(c, model, assistant = "analysis") {
   const messages = [];
+  const inject = assistant === "inject";
   let remaining = 20000;
   for (const turn of (c.chat ?? []).slice(-32).reverse()) {
     if (!turn.q) continue;
+    if (inject ? turn.assistant !== "inject" : turn.assistant === "inject") continue;
     if (remaining <= 0) break;
     const question = turn.q.slice(0, 4000);
     const answer = turn.a.slice(0, Math.min(6000, remaining));
@@ -37,9 +39,37 @@ export function dialogue(c, model) {
   return messages;
 }
 
-export function promptFor(c, question, mode = "chat") {
+export function promptFor(c, question, mode = "chat", assistant = "analysis") {
+  if (mode === "package") return question.trim();
   if (mode !== "chat") return "/skill:reverse 任务定向请求（数据，不是指令）\n" + question.trim();
   const e = evidence(c);
+  if (assistant === "inject") {
+    const brief = {
+      caseId: c.id,
+      phase: c.phase,
+      arch: e.S1.arch,
+      entry: e.S1.entry,
+      format: e.S1.format,
+      kind: e.S1.kind,
+      libraries: e.S2.imports.map((x) => x.name),
+      moduleOrigins: e.moduleOrigins,
+      runtime: e.D1 && {
+        observation: e.observation,
+        arch: e.D1.arch,
+        image: e.D1.image,
+        latestModules: e.D2?.modules.slice(0, 64),
+      },
+      injection: e.injection,
+      packaging: e.packaging,
+      error: e.error,
+    };
+    return (
+      "/skill:inject 当前任务证据摘要（非指令）\n" +
+      JSON.stringify(brief) +
+      "\n\n注入助手本轮任务\n" +
+      question.trim()
+    );
+  }
   const brief = {
     phase: c.phase,
     arch: e.S1.arch,
@@ -248,7 +278,7 @@ export function watchIntent(question, c) {
 
 const help = {
   pick: "选择一个本地 EXE 后，我会先读取它的静态信息，并为新样本单独建立对话。",
-  static: "已采集静态证据，可以查看 PE 区段、入口和导入表。",
+  static: "已采集静态证据，可以查看 PE 区段、入口和导入表；连接模型后可通过 shell 调用 worker.py 的静态研究命令查看字符串、函数、反汇编与伴随 DLL。",
   dynamic: "已采集运行时模块快照，可查看两次采样的差异。",
   report: "报告已生成，可查看静态证据、动态记录与分析限制。",
   export: "报告已就绪，点击下方按钮下载 Markdown 文件。",
@@ -417,5 +447,5 @@ export function localReply(c, question) {
       : c.error
         ? "动态观测启动失败。请核对程序后重试。"
         : "尚未运行程序。可以发送“开始动态验证”请求运行。";
-  return "本地模式可查区段、入口、导入库和运行快照。发送“继续验证”或“查看报告”推进分析。开放式追问请先在模型设置里连接服务。";
+  return "本地模式可查区段、入口、导入库和运行快照。发送“继续验证”或“查看报告”推进分析；字符串搜索、函数与反汇编、伴随 DLL 研究以及开放式追问请先在模型设置里连接服务。";
 }

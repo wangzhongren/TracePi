@@ -1,5 +1,23 @@
 import { bindRecords, records } from "./records.js";
+import { Marked } from "/marked.esm.js";
 const $ = (s) => document.querySelector(s);
+// 右侧面板按顶部按钮切换三个视图：静态分析、Frida 注入、记录与报告。
+let view = "static";
+const panelViews = { static: "静态分析", frida: "Frida 注入", records: "记录与报告" };
+const targetViews = {
+  "sections-card": "static",
+  "imports-card": "static",
+  "exports-card": "static",
+  "assets-card": "static",
+  "dynamic-card": "frida",
+  "watch-card": "frida",
+  "inj-card": "frida",
+  "scripts-card": "frida",
+  "package-card": "frida",
+  "tests-card": "records",
+  "testpage-card": "records",
+  "report-card": "records",
+};
 const glyphs = {
   bubble: "M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4V6a2 2 0 0 1 2-2ZM8 9h8m-8 4h5",
   inspect: "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM15 4v16",
@@ -31,6 +49,7 @@ const glyphs = {
   close: "m6 6 12 12M6 18 18 6",
   refresh: "M3 4v6h6M3 10a9 9 0 1 1 1 7",
   pulse: "M2 12h5l4-9 4 18 3-9h4",
+  image: "M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1ZM4 16l5-4 4 3 3-2 4 3M9 9h.01",
 };
 const icon = (n) =>
   `<svg aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" fill="none"><path d="${glyphs[n]}"/></svg>`;
@@ -40,6 +59,40 @@ const esc = (s) =>
     /[&<>"']/g,
     (t) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[t],
   );
+// Markdown 渲染：用 marked 渲染模型回复与思考内容；原始 HTML 一律转义，链接仅允许 http(s)/mailto。
+const safeHref = (href, image = false) => {
+  const raw = String(href || "").trim();
+  if (/^(https?:|mailto:)/i.test(raw)) return raw;
+  if (image && /^data:image\/(png|jpe?g|webp|gif);base64,/i.test(raw)) return raw;
+  return "";
+};
+const markdown = new Marked({
+  gfm: true,
+  breaks: true,
+  renderer: {
+    html({ text }) {
+      return esc(text);
+    },
+    link({ href, title, tokens }) {
+      const text = this.parser.parseInline(tokens);
+      const url = safeHref(href);
+      if (!url) return text;
+      return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer"${title ? ` title="${esc(title)}"` : ""}>${text}</a>`;
+    },
+    image({ href, title, text }) {
+      const url = safeHref(href, true);
+      if (!url) return esc(text || "");
+      return `<img src="${esc(url)}" alt="${esc(text || "")}"${title ? ` title="${esc(title)}"` : ""} loading="lazy">`;
+    },
+  },
+});
+function renderMarkdown(text) {
+  try {
+    return markdown.parse(String(text ?? ""), { async: false });
+  } catch {
+    return esc(text);
+  }
+}
 const hex = (n) => "0x" + n.toString(16).toUpperCase().padStart(8, "0");
 const bytes = (n) =>
   n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(2) + " MB";
@@ -70,6 +123,36 @@ const activeModel = () => {
   return data.models.includes(a) || (a.startsWith("custom:") && data.settings.profiles[a.slice(7)]) ? a : "";
 };
 let chat = [];
+let assistantView = "analysis";
+const assistantDrafts = { analysis: "", inject: "" };
+const assistantLabels = { analysis: "分析助手", inject: "注入助手" };
+let selectedScripts = new Set();
+let knownScriptIds = new Set();
+let packagePort = 17654;
+let refreshingPkgChat = false;
+const PACKAGE_WS_PROTOCOL = [
+  "连接：ws://127.0.0.1:<端口>（DLL 加载后自动启动，仅绑定本机回环地址）",
+  "连接建立后先收到 {\"type\":\"hello\",...}（含 hooks、actions、events.lastSeq）。",
+  "命令（JSON）：{\"id\":\"1\",\"cmd\":\"list\"}",
+  "  list / status          查看 DLL、PID、钩子与动作列表",
+  "  enable / disable       {\"id\":\"2\",\"cmd\":\"disable\",\"hook\":\"<钩子 id 或脚本 id>\"}",
+  "  action                 {\"id\":\"3\",\"cmd\":\"action\",\"action\":\"<动作 id>\",\"args\":{...}}（别名 invoke / call）",
+  "  events                 {\"id\":\"4\",\"cmd\":\"events\",\"since\":0,\"limit\":100}（最多 512 条环形缓存）",
+  "  ping                   {\"id\":\"5\",\"cmd\":\"ping\"}",
+  "回复：{\"type\":\"reply\",\"id\":\"1\",\"ok\":true,\"result\":...} 或 {\"ok\":false,\"error\":\"...\"}",
+  "事件：{\"type\":\"event\",\"seq\":1,\"time\":...,\"pid\":...,\"tid\":...,\"hook\":\"...\",\"script\":\"...\",\"phase\":\"enter\",\"data\":{...}}",
+].join("\n");
+function reconcileScripts(scripts) {
+  const ids = new Set(scripts.map((v) => v.id));
+  for (const id of [...selectedScripts]) if (!ids.has(id)) selectedScripts.delete(id);
+  for (const v of scripts) if (!knownScriptIds.has(v.id)) selectedScripts.add(v.id);
+  knownScriptIds = ids;
+}
+// 待发送的图片附件：{ name, mime, data(base64), preview(data URL) }。
+let attachments = [];
+const MAX_IMAGES = 4;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const IMAGE_MIMES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 const compactSidebar = matchMedia("(max-width: 1040px)");
 const syncSidebar = () => document.body.classList.toggle("hide", compactSidebar.matches);
 syncSidebar();
@@ -81,14 +164,107 @@ function toast(text, sticky = false) {
   $("#toast").hidden = false;
   if (!sticky) timer = setTimeout(() => ($("#toast").hidden = true), 4200);
 }
+const imageSrc = (im) =>
+  im.preview ||
+  `/image/${c.id}/${encodeURIComponent(im.file)}?token=${encodeURIComponent($('meta[name="local"]').content)}`;
+function renderAttachments() {
+  const box = $("#attachments");
+  if (!box) return;
+  box.hidden = !attachments.length;
+  box.innerHTML = attachments
+    .map(
+      (a, i) =>
+        `<div class="attachment"><img src="${a.preview}" alt="${esc(a.name)}"><button type="button" data-act="unattach" data-i="${i}" title="移除图片" aria-label="移除 ${esc(a.name)}">${icon("close")}</button><span>${esc(a.name)}</span></div>`,
+    )
+    .join("");
+}
+async function addImages(files) {
+  for (const file of [...files]) {
+    if (!IMAGE_MIMES.includes(file.type)) {
+      toast("仅支持 PNG、JPEG、WebP、GIF 图片。");
+      continue;
+    }
+    if (attachments.length >= MAX_IMAGES) {
+      toast("每条消息最多附带 " + MAX_IMAGES + " 张图片。");
+      break;
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      toast("图片过大（最大 8 MB）：" + (file.name || "图片"));
+      continue;
+    }
+    const preview = await new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => resolve("");
+      reader.readAsDataURL(file);
+    });
+    const match = /^data:([^;]+);base64,(.*)$/.exec(preview);
+    if (!match) {
+      toast("读取图片失败：" + (file.name || "图片"));
+      continue;
+    }
+    attachments.push({ name: (file.name || "粘贴的图片").slice(0, 120), mime: match[1], data: match[2], preview });
+  }
+  renderAttachments();
+}
 async function api(op, args = {}) {
-  const r = await fetch("/api", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-TracePi": $('meta[name="local"]').content },
-    body: JSON.stringify({ op, ...args }),
-  });
+  let r;
+  try {
+    r = await fetch("/api", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TracePi": $('meta[name="local"]').content },
+      body: JSON.stringify({ op, ...args }),
+    });
+  } catch {
+    throw Error("无法连接本地 TracePi 服务：请刷新页面，或确认 TracePi 服务窗口仍在运行。");
+  }
   const result = await r.json();
   if (!r.ok) throw Error(result.error || "工作台连接失败");
+  return result;
+}
+async function streamAsk(args, onEvent) {
+  let r;
+  try {
+    r = await fetch("/api", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-TracePi": $('meta[name="local"]').content },
+      body: JSON.stringify({ op: "ask", stream: true, ...args }),
+    });
+  } catch {
+    throw Error("无法连接本地 TracePi 服务：请刷新页面，或确认 TracePi 服务窗口仍在运行。");
+  }
+  if (!r.ok) {
+    let message = "工作台连接失败";
+    try {
+      message = (await r.json()).error || message;
+    } catch {}
+    throw Error(message);
+  }
+  const reader = r.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "",
+    result;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let index;
+    while ((index = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, index).trim();
+      buffer = buffer.slice(index + 1);
+      if (!line) continue;
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (event.type === "result") result = event.result;
+      else if (event.type === "error") throw Error(event.error || "模型请求失败或超时，请检查 Pi 的模型连接。");
+      else onEvent?.(event);
+    }
+  }
+  if (!result) throw Error("模型请求中断，请重试。");
   return result;
 }
 async function task(label, fn) {
@@ -108,13 +284,28 @@ async function task(label, fn) {
 }
 function load(x) {
   if (x.cancelled) return;
-  if (c?.id !== x.record?.id) panelOpen = !narrow.matches;
+  if (c?.id !== x.record?.id) {
+    panelOpen = !narrow.matches;
+    // 正在观测的任务默认打开 Frida 注入视图，其余任务默认显示静态分析。
+    view = x.record?.phase === "observing" ? "frida" : "static";
+    attachments = [];
+    assistantView = "analysis";
+    if (c) {
+      assistantDrafts.analysis = "";
+      assistantDrafts.inject = "";
+    }
+    selectedScripts = new Set();
+    knownScriptIds = new Set();
+    packagePort = x.record?.packaging?.port ?? 17654;
+  }
   data = x;
   c = data.record;
   s = c?.sample;
   metric = "size";
   chat = c?.chat ?? [];
   model = activeModel();
+  if (c) reconcileScripts(c.injections?.scripts ?? []);
+  if (c?.packaging?.port) packagePort = c.packaging.port;
   render();
   window.scrollTo(0, 0);
 }
@@ -134,8 +325,9 @@ function history() {
       .join("") || `<p class="muted" style="padding:10px">${q ? "暂无匹配记录" : "暂无分析记录"}</p>`;
 }
 function syncPanels() {
-  $("#main").classList.toggle("panel-open", panelOpen);
   const control = $("#focus");
+  if (!control) return;
+  $("#main").classList.toggle("panel-open", panelOpen);
   control.hidden = false;
   control.setAttribute("aria-controls", "inspector");
   control.setAttribute("aria-expanded", panelOpen);
@@ -197,9 +389,14 @@ function observationControls() {
   if (c.error) return errorBanner();
   return "";
 }
+function syncViewTabs() {
+  document.querySelectorAll(".view-tab").forEach((btn) => {
+    const on = btn.dataset.view === view;
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+}
 function render() {
-  const editor = $("textarea");
-  const draft = editor && (editor.dataset.case === c?.id || !editor.dataset.case) ? editor.value : "";
   $("#model").innerHTML =
     icon("cpu") + "<span>" + esc(model ? modelName() : "连接模型") + "</span>" + icon("down");
   $("#crumb").innerHTML = c ? icon("right") + "<span>" + esc(s.name) + "</span>" : "";
@@ -209,13 +406,40 @@ function render() {
       <div class="inspector-body">${sampleHeader()}${observationControls()}<div class="stack" id="result"></div></div>
     </section>`;
   syncPanels();
+  syncViewTabs();
   showResult();
   if (c) showChat();
-  $("textarea").value = draft;
+  renderAttachments();
+  $("textarea").value = assistantDrafts[assistantView] || "";
+  syncStream();
+}
+function saveDraft() {
+  const editor = $("textarea");
+  if (editor && (editor.dataset.case === c?.id || !editor.dataset.case)) assistantDrafts[assistantView] = editor.value;
+}
+function refreshFridaPreservingScroll() {
+  if (view !== "frida") return;
+  const body = $(".inspector-body");
+  const offset = body?.scrollTop || 0;
+  const logs = panelLogPositions();
+  showResult();
+  restorePanelLogs(logs);
+  if (body) body.scrollTop = offset;
+}
+function selectedScriptIds() {
+  return (c?.injections?.scripts ?? []).filter((v) => selectedScripts.has(v.id)).map((v) => v.id);
+}
+function updatePackageCard() {
+  const el = $("#package-card");
+  if (!el) return;
+  el.outerHTML = packageCard();
 }
 function openPanel(target) {
+  const next = target ? (target.startsWith("panel-") ? "frida" : targetViews[target]) : "";
+  if (next && panelViews[next]) view = next;
   panelOpen = true;
   syncPanels();
+  syncViewTabs();
   const body = $(".inspector-body");
   if (body) body.scrollTop = 0;
   showResult(target);
@@ -246,7 +470,7 @@ function sections() {
       .join("")}</tbody></table></div></section>`;
 }
 function imports() {
-  return `<section class="card"><div class="card-head">${icon("link")}<h2>导入表</h2><span class="count">${s.importTotal}</span><span class="spacer"></span><span class="muted">${s.importCount} 个导入符号</span></div>
+  return `<section class="card" id="imports-card"><div class="card-head">${icon("link")}<h2>导入表</h2><span class="count">${s.importTotal}</span><span class="spacer"></span><span class="muted">${s.importCount} 个导入符号</span></div>
   ${s.imports.map((i) => `<details><summary>${icon("right")}<b>${esc(i.name)}</b><span class="spacer"></span><span class="muted">${i.count} 个符号</span></summary><div class="symbols">${i.symbols.map((n) => "<code>" + esc(n) + "</code>").join("")}${i.symbols.length < i.count ? "仅列出前 200 个" : ""}</div></details>`).join("") || '<div class="text">未解析到普通导入项。</div>'}
   ${s.importTotal > 128 ? '<div class="text">仅展示前 128 个库。</div>' : ""}</section>
   <section class="card"><div class="card-head">${icon("file")}<h2>文件信息</h2></div><div class="text"><p>入口 RVA　${hex(s.entry)}　 ·　 映像大小　${bytes(s.image)}</p>${s.kind === "dll" ? "<p>样本类型　DLL（动态链接库，只支持静态分析）</p>" : ""}${s.elevation ? `<p>执行级别　${esc(s.elevation)}${elevationLabels[s.elevation] ? `（${esc(elevationLabels[s.elevation])}）` : ""}</p>` : ""}${s.overlay ? `<p>覆盖层　PE 末尾还有 ${bytes(s.overlay)} 附加数据（未解析）</p>` : ""}<p>路径　${esc(s.path)}</p><p>SHA-256　<code>${esc(s.sha)}</code></p></div></section>`;
@@ -258,6 +482,9 @@ function exportsCard() {
   return `<section class="card" id="exports-card"><div class="card-head">${icon("link")}<h2>导出表</h2><span class="count">${total}</span><span class="spacer"></span><span class="muted">${ex.length} 个已列出</span></div>
   <div class="symbols">${ex.map((e) => `<code title="序号 ${e.ordinal}${e.forwarder ? " · 转发到 " + esc(e.forwarder) : ""}">${esc(e.name)}${e.forwarder ? " → " + esc(e.forwarder) : ""}</code>`).join("")}</div>
   ${total > ex.length ? '<div class="text">仅列出前 200 个符号。</div>' : ""}</section>`;
+}
+function researchCard() {
+  return `<section class="card" id="research-card"><div class="card-head">${icon("binary")}<h2>静态研究</h2></div><div class="text"><p>让 AI 先静态研究程序，再用 Frida 调试验证：AI 通过已有的 shell 能力运行 <code>worker.py</code> 的静态研究命令（只读取文件，不运行程序）——<code>peinfo</code> 查看 PE/编译信息与 PDB，<code>strings</code> 搜索 ASCII/UTF-16 字符串，<code>functions</code> 列出函数，<code>disasm</code> 反汇编代码（注释标出导入 API），<code>xrefs</code> 查找交叉引用；也可用 <code>file</code> 参数分析同目录伴随 DLL/EXE 的同等内容。</p><p>例如：“先用静态研究看看入口函数做了什么”“搜索登录相关字符串，找到引用它的函数并读汇编”“分析同目录的 Helper.dll 导出和调用关系”。Frida 只作为调试和验证运行时行为的手段。</p></div></section>`;
 }
 function assets() {
   const res = s.resources ?? [],
@@ -396,33 +623,152 @@ async function toggleFrida(el) {
   }
   el.disabled = true;
   const closeTarget = !!$("#close-target")?.checked;
-  await task("正在停止 Frida 并整理报告…", async () => {
-    const x = await api("finish", { id: c.id, confirm: true, closeTarget });
-    load(x);
-    toast("Frida 已停止，报告已生成；可随时重新打开开关继续观测。");
-  });
-  el.disabled = false;
+  try {
+    await task("正在停止 Frida 并整理报告…", async () => {
+      const x = await api("finish", { id: c.id, confirm: true, closeTarget });
+      load(x);
+      toast("Frida 已停止，报告已生成；可随时重新打开开关继续观测。");
+    });
+  } finally {
+    // 停止失败（例如本地服务已断开）时把开关恢复到真实状态，避免界面卡在错误的状态。
+    if (el.isConnected) {
+      el.disabled = false;
+      el.checked = live();
+    }
+  }
 }
-function injectionCard() {
+function panelLogs(scriptId, events) {
+  const list = events.filter((e) => e.script === scriptId);
+  if (!list.length)
+    return '<div class="panel-empty muted">尚无日志。脚本通过 send() 回传的数据会实时流式显示在这里。</div>';
+  return list
+    .map(
+      (e) =>
+        `<div class="panel-log${e.type === "error" ? " err" : ""}"><span class="panel-log-meta">#${e.sample} · ${(Number(e.at) / 1000).toFixed(2)}s${e.type === "error" ? " · 错误" : ""}</span><code>${esc(e.data)}</code></div>`,
+    )
+    .join("");
+}
+// 「Frida 注入」视图的控制面板：AI 按模板编写脚本、注入测试后注册；实时显示该脚本的日志并提供触发按钮。
+function panels() {
+  // 最新注册的面板排在最上面；停止的旧面板仍保留日志可查。
+  const scripts = (c?.injections?.scripts ?? [])
+    .filter((s) => s.panel)
+    .sort((a, b) => String(b.panel.registeredAt || "").localeCompare(String(a.panel.registeredAt || "")));
+  if (!scripts.length) return "";
+  const events = c.injections?.events ?? [];
+  return scripts
+    .map((s) => {
+      const p = s.panel;
+      const running = live() && !s.removedAt;
+      const status = s.error ? "失败：" + s.error : running ? "运行中" : s.removedAt ? "已停止" : "未运行";
+      return `<section class="card panel-card" id="panel-${esc(s.id)}"><div class="card-head">${icon("spark")}<h2>${esc(p.title)}</h2>${running ? '<span class="badge panel-live">运行中</span>' : '<span class="badge">已停止</span>'}<span class="spacer"></span><small class="record-mode">控制面板 · 脚本 ${esc(s.id)} · 注入 #${s.sample}</small></div>
+        ${p.description ? `<div class="text"><p>${esc(p.description)}</p></div>` : ""}
+        ${
+          p.buttons?.length
+            ? `<div class="panel-actions">${p.buttons
+                .map(
+                  (b) =>
+                    `<button class="${running ? "primary" : "outline"}" type="button" data-act="panel-trigger" data-script="${esc(s.id)}" data-action="${esc(b.id)}" ${running ? "" : "disabled"} title="${running ? "在目标进程中触发 " + esc(b.id) : "脚本未在运行：重新打开 Frida、重新注入并注册后才能触发"}">${icon("play")}${esc(b.label)}</button>`,
+                )
+                .join("")}</div>`
+            : '<div class="text"><p class="muted">该面板没有触发按钮。</p></div>'
+        }
+        <div class="panel-logs" data-script="${esc(s.id)}">${panelLogs(s.id, events)}</div>
+        ${!running && s.removedAt && !s.error ? '<div class="text"><p class="muted">脚本已停止（观测结束或连接重连），日志已保留；需要时重新注入并注册。</p></div>' : ""}
+      </section>`;
+    })
+    .join("");
+}
+function scriptStatus(s) {
+  if (s.error) return "失败：" + s.error;
+  if (s.removedAt) return "已停止";
+  return live() ? "运行中" : "未运行";
+}
+// 「Frida 注入」视图的脚本列表：显示每个脚本的用途与源码，并勾选要打包为 MinHook DLL 的脚本。
+function scriptsCard() {
   const inj = c?.injections;
   if (!inj || (!inj.scripts?.length && !inj.events?.length)) return "";
   const scripts = inj.scripts || [];
-  const events = (inj.events || []).slice(-30);
-  return `<section class="card inj-card"><div class="card-head">${icon("spark")}<h2>Frida 注入脚本</h2><span class="count">${scripts.length}</span><span class="spacer"></span><small class="record-mode">${live() ? "自动可注入" : "已封存"}</small></div>
-    <div class="text"><p>${live() ? "Frida 运行中，注入已自动开启：主聊天可以让 AI 编写 Frida 注入脚本并注入当前进程，动态获取函数调用等数据。" : "观测已结束，注入脚本已停止，以下为已回传的数据。"}</p></div>
-    <div class="scroll"><table><thead><tr><th>脚本</th><th>用途</th><th>注入采样</th><th>状态</th><th>回传</th></tr></thead><tbody>${scripts
-      .map(
-        (s) =>
-          `<tr><td>${esc(s.id)}</td><td>${esc(s.purpose || "—")}</td><td>#${s.sample}</td><td>${s.error ? "失败：" + esc(s.error) : s.removedAt ? "已卸载" : "运行中"}</td><td>${s.events}</td></tr>`,
-      )
-      .join("")}</tbody></table></div>
+  const panelIds = new Set(scripts.filter((s) => s.panel).map((s) => s.id));
+  const events = (inj.events || []).filter((e) => !panelIds.has(e.script));
+  const picked = scripts.filter((s) => selectedScripts.has(s.id)).length;
+  return `<section class="card inj-card" id="scripts-card"><div class="card-head">${icon("spark")}<h2>注入脚本</h2><span class="count">${scripts.length}</span><span class="spacer"></span><small class="record-mode">已选 ${picked} 个可打包</small></div>
+    <div class="text"><p>${live() ? "Frida 运行中，注入已自动开启：主聊天或「注入助手」可以让 AI 编写 Frida 注入脚本并注入当前进程，日志通过流式通道实时回传，不限制条数或长度。勾选下方脚本后可在「MinHook 打包会话」中转换为带 WebSocket 服务的 DLL。" : "观测已结束，注入脚本已停止，以下为已回传的数据；仍可在「注入助手」中查看和选择脚本进行 MinHook 打包。"}</p></div>
+    ${
+      scripts.length
+        ? `<div class="scripts-head-actions"><button class="outline" type="button" data-act="select-all-scripts">全选</button><button class="outline" type="button" data-act="select-none-scripts">清空选择</button><span class="muted">展开可查看用途与脚本源码</span></div>
+    <div class="script-list">${scripts
+      .map((s) => {
+        const on = selectedScripts.has(s.id);
+        return `<div class="script-item ${on ? "on" : ""}">
+          <input type="checkbox" data-script-select="${esc(s.id)}" ${on ? "checked" : ""} aria-label="选择脚本 ${esc(s.id)} 用于打包">
+          <div class="script-main">
+            <div class="script-head"><code>${esc(s.id)}</code><span class="badge">${esc(scriptStatus(s))}</span><span class="muted">注入 #${s.sample} · 回传 ${s.events} 条</span>${s.panel ? `<span class="badge panel-live">控制面板 · ${esc(s.panel.title)}</span>` : ""}</div>
+            <div class="script-purpose">${esc(s.purpose || "（脚本没有填写用途说明）")}</div>
+            <details class="script-source"><summary>查看脚本源码 · ${(s.source || "").length} 字符</summary><pre><code>${esc(s.source || "")}</code></pre></details>
+          </div>
+        </div>`;
+      })
+      .join("")}</div>`
+        : ""
+    }
     ${
       events.length
         ? `<div class="scroll inj-events"><table><thead><tr><th>脚本</th><th>采样</th><th>数据</th></tr></thead><tbody>${events
-            .map((e) => `<tr><td>${esc(e.script)}</td><td>#${e.sample}</td><td><code>${esc(e.data.slice(0, 400))}</code></td></tr>`)
-            .join("")}</tbody></table></div>${inj.dropped ? `<p class="muted">超出上限而丢弃 ${inj.dropped} 条事件。</p>` : ""}`
-        : '<div class="text"><p>尚未收到脚本回传的数据。</p></div>'
+            .map((e) => `<tr><td>${esc(e.script)}</td><td>#${e.sample}</td><td><code>${esc(e.data)}</code></td></tr>`)
+            .join("")}</tbody></table></div>`
+        : panelIds.size
+          ? '<div class="text"><p class="muted">控制面板脚本的日志显示在上方控制面板中。</p></div>'
+          : scripts.length
+            ? '<div class="text"><p>尚未收到脚本回传的数据。</p></div>'
+            : ""
     }</section>`;
+}
+function packagingStatusText(p) {
+  return { preparing: "准备中", converting: "注入助手转换脚本中", building: "编译 MinHook DLL 中", ready: "打包完成", failed: "打包失败" }[p.status] || p.status;
+}
+// MinHook 打包会话：把选中的 Frida 脚本交给注入助手转换成原生钩子并编译为带 WebSocket 服务的 DLL。
+function packageCard() {
+  const p = c?.packaging;
+  const scripts = c?.injections?.scripts ?? [];
+  if (!p && !scripts.length) return "";
+  const selected = scripts.filter((s) => selectedScripts.has(s.id));
+  const running = !!p && ["preparing", "converting", "building"].includes(p.status);
+  const archOk = ["x64", "x86"].includes(c?.sample?.arch);
+  const port = p?.port ?? packagePort;
+  const logs = p?.logs ?? [];
+  return `<section class="card package-card" id="package-card"><div class="card-head">${icon("binary")}<h2>MinHook 打包会话</h2>${p ? `<span class="badge pkg-${esc(p.status)}">${esc(packagingStatusText(p))}</span>` : ""}<span class="spacer"></span><small class="record-mode">${esc(c?.sample?.arch || "")} · 端口 ${esc(String(port))}</small></div>
+  <div class="text"><p>把选中的 Frida 注入脚本由注入助手转换为 MinHook 原生钩子并编译为 <code>TracePiHooks.dll</code>；DLL 内置 WebSocket 服务（仅监听 127.0.0.1），外部客户端可发送命令管理或触发钩子，钩子数据会以事件消息推送出来。</p>
+  ${!archOk ? `<p class="bad">当前样本架构 ${esc(c?.sample?.arch || "未知")} 不受支持：MinHook 打包仅支持 x64 / x86（ARM64 不支持）。</p>` : ""}</div>
+  <div class="package-form">
+    <label class="port-field">WebSocket 端口 <input id="package-port" type="number" min="1024" max="65535" value="${esc(String(port))}" ${running ? "disabled" : ""}></label>
+    <span class="muted">已选 ${selected.length} / ${scripts.length} 个脚本</span>
+    <span class="spacer"></span>
+    <button class="primary" type="button" data-act="package-start" ${running || !selected.length || !archOk || !c?.injections?.scripts?.length ? "disabled" : ""}>${icon("play")}${running ? "打包中…" : p ? "重新开启打包会话" : "开启打包会话"}</button>
+  </div>
+  <div class="selected-summary">${selected.length ? selected.map((s) => `<span class="chip" title="${esc(s.purpose || "")}"><code>${esc(s.id)}</code>${esc((s.purpose || "未填写用途").slice(0, 60))}</span>`).join("") : `<span class="muted">请在上方「注入脚本」列表中勾选至少一个脚本。</span>`}</div>
+  ${
+    p
+      ? `<div class="package-status">
+    <p><strong>${esc(packagingStatusText(p))}</strong> · ${esc(p.stage || "")}${p.model ? " · 模型 " + esc(p.model) : ""} · 已尝试 ${p.attempts ?? 0} 次 · 会话 ${esc(String(p.id || "").slice(0, 8))}</p>
+    ${p.error ? `<p class="bad">${esc(p.error)}</p>` : ""}
+    ${
+      p.dllFile
+        ? `<div class="pkg-result"><div><strong>TracePiHooks.dll</strong> <span class="muted">${bytes(p.dllBytes || 0)} · SHA-256 ${esc(String(p.dllSha || "").slice(0, 16))}…</span><br><code>cases/${esc(c.id)}/package/${esc(p.dllFile)}</code></div><span class="spacer"></span><button class="outline" type="button" data-act="download-package">${icon("download")}下载 DLL</button></div>
+    <div class="ws-info"><p>WebSocket：<code>ws://127.0.0.1:${esc(String(p.port))}</code>（DLL 加载后自动启动；可用环境变量 <code>TRACEPI_WS_PORT</code> 覆盖，或调用导出函数 <code>TracePiStart(port)</code>；<code>TRACEPI_HOOKS_DISABLED=1</code> 可让钩子默认停用）。</p>
+    <details><summary>外部调度协议与命令</summary><pre><code>${esc(PACKAGE_WS_PROTOCOL)}</code></pre></details></div>`
+        : ""
+    }
+    <div class="pkg-actions">
+      <button class="outline" type="button" data-act="package-build" ${p.sourceFile ? "" : "disabled"} title="${p.sourceFile ? "用当前 hooks.gen.cpp 重新编译" : "还没有生成的 hooks.gen.cpp"}">${icon("refresh")}重新编译</button>
+      <button class="outline" type="button" data-act="fix-package">${icon("spark")}${p.status === "failed" ? "让注入助手修复" : "让注入助手调整"}</button>
+    </div>
+    ${logs.length ? `<details class="pkg-logs" ${running ? "open" : ""}><summary>打包过程日志 · ${logs.length} 条</summary><div class="pkg-log-list">${logs.map((l) => `<div class="pkg-log"><span class="panel-log-meta">${new Date(l.at).toLocaleTimeString("zh-CN", { hour12: false })}</span><span>${esc(l.text)}</span></div>`).join("")}</div></details>` : ""}
+    ${p.buildLog ? `<details class="pkg-buildlog"><summary>编译器输出</summary><pre><code>${esc(p.buildLog)}</code></pre></details>` : ""}
+  </div>`
+      : ""
+  }
+  </section>`;
 }
 function dynamic() {
   const d = c.dynamic,
@@ -452,7 +798,7 @@ function dynamic() {
         const o = origins.get(n.toLowerCase());
         return `<tr><td>${esc(n)}</td><td>${o ? esc(originLabels[o.origin] || o.origin) : "—"}</td><td class="muted" title="${esc(o?.path || "")}">${esc(o?.path ? dirOf(o.path) : "—")}</td><td>${x.matched.some((v) => v.toLowerCase() === n.toLowerCase()) ? "是" : "—"}</td><td>${d.first.modules.includes(n) ? "✓" : "—"}</td><td>${d.last?.modules.includes(n) ? "✓" : "—"}</td></tr>`;
       })
-      .join("")}</tbody></table></div></section>${injectionCard()}`
+      .join("")}</tbody></table></div></section>`
   );
 }
 // ---------- 第二阶段：功能观察面板 ----------
@@ -718,24 +1064,55 @@ function inspectorContent() {
   if (!c)
     return `<div class="unloaded">
     <div class="fileico">${icon("binary")}</div><h2>等待选择程序</h2>
-    <p>选择 EXE 后，这里会显示 PE 区段、导入表和文件信息。</p>
+    <p>选择 EXE 后，右侧可按顶部按钮切换静态分析、Frida 注入与记录报告。</p>
     <button class="outline" disabled>${icon("play")}启动 Frida</button>
     <small>完成静态分析后可用</small></div>`;
-  const parts = [dynamic(), watchPanel(), records(c, !!model), sections(), imports(), exportsCard(), assets()];
+  if (view === "static") return [sections(), imports(), exportsCard(), assets(), researchCard()].join("");
+  if (view === "frida") return [panels(), scriptsCard(), packageCard(), dynamic(), watchPanel()].join("");
+  const parts = [records(c, !!model)];
   if (c.phase === "complete" || c.tests) parts.push(testsPanel(), testPagePanel());
   if (c.report) parts.push(report());
   return parts.join("");
 }
+function panelLogPositions() {
+  const out = {};
+  document.querySelectorAll(".panel-logs").forEach((el) => {
+    out[el.dataset.script] = { top: el.scrollTop, bottom: el.scrollHeight - el.scrollTop - el.clientHeight };
+  });
+  return out;
+}
+function restorePanelLogs(before) {
+  document.querySelectorAll(".panel-logs").forEach((el) => {
+    const prev = before[el.dataset.script];
+    if (!prev) el.scrollTop = el.scrollHeight;
+    else if (prev.bottom < 40) el.scrollTop = el.scrollHeight;
+    else el.scrollTop = prev.top;
+  });
+}
 function showResult(target) {
   const result = $("#result");
   if (!result) return;
+  const logs = panelLogPositions();
   result.innerHTML = inspectorContent();
+  restorePanelLogs(logs);
   if (typeof target === "string" && target) {
     const el = document.getElementById(target);
     if (el) el.scrollIntoView({ block: "start", behavior: "smooth" });
   }
 }
+function injectIntro() {
+  if (!c)
+    return `<div class="welcome"><img src="/logo.svg" width="52" alt="">
+    <h2>注入助手</h2>
+    <p>选择程序后，可以让注入助手编写并测试 Frida 注入脚本、注册控制面板，或开启 MinHook 打包会话生成带 WebSocket 服务的 DLL。</p>
+    <button class="primary" data-act="new">${icon("file")}选择程序</button></div><div id="chat"></div>`;
+  const p = c.packaging;
+  return `<div class="summary"><div class="intro">${icon("spark")}注入助手</div>
+    <p>负责编写和测试 Frida 注入脚本、注册控制面板，以及把选中的脚本转换为 MinHook 原生钩子并编译为带 WebSocket 服务的 DLL。</p>
+    <div class="note">${live() ? "Frida 正在运行，可直接让注入助手编写并注入脚本；在右侧「Frida 注入」视图可查看每个脚本的用途并勾选脚本开启打包会话。" : c.injections?.scripts?.length ? "已有注入脚本可在右侧「Frida 注入」视图查看用途、源码并选择打包；重新打开 Frida 后可继续注入测试。" : "先打开聊天框下方的「Frida」开关启动观测，再让注入助手编写脚本注入调试。"}${p ? " 当前打包状态：" + esc(packagingStatusText(p)) + "。" : ""}</div></div><div id="chat"></div>`;
+}
 function intro() {
+  if (assistantView === "inject") return injectIntro();
   if (!c)
     return `<div class="welcome"><img src="/logo.svg" width="52" alt="">
     <h2>想分析哪个 Windows 程序？</h2>
@@ -748,17 +1125,17 @@ function intro() {
     : `样本为 <strong>${esc(s.arch)} ${esc(s.format)}</strong> ${s.kind === "dll" ? "DLL" : "程序"}，包含 <strong>${s.sections.length}</strong> 个区段${s.exports?.length ? `，导出 <strong>${s.exportTotal ?? s.exports.length}</strong> 个符号` : ""}，从 <strong>${s.importTotal}</strong> 个库导入了 <strong>${s.importCount}</strong> 个符号。`;
   const hint = pendingReport()
     ? live()
-      ? "在聊天里描述操作和结果；Frida 运行中注入已自动开启，可让 AI 编写 Frida 注入脚本并注入当前进程，动态获取函数调用、入参、返回值等数据。"
+      ? "在聊天里描述操作和结果；Frida 运行中注入已自动开启，可让 AI 编写 Frida 注入脚本并注册到右侧「Frida 注入」视图的控制面板（实时日志与触发按钮）。"
       : "在聊天里描述操作和结果，功能文档与调用表会随对话更新。"
     : c.phase === "failed"
-      ? "尚未生成报告，请检查右侧错误信息。"
+      ? "尚未生成报告，请检查错误信息。"
       : c.report
         ? "报告已生成。任务不会锁定：重新打开「Frida」开关可继续观测，停止时会按最新记录更新报告与测试。"
         : d
           ? "快照只说明模块加载情况，无法确认具体函数是否已执行。"
           : s.kind === "dll"
-            ? "DLL 不能直接运行，只支持静态分析。可以查看导出表、嵌入资源和同目录文件，或回到加载它的 EXE 任务开启 Frida 观测。"
-            : "可以先问我某个区段或依赖库的作用，再用 Frida 对照运行时加载的模块。右侧还会列出嵌入资源、覆盖层和同目录的 DLL/EXE/资源文件。";
+            ? "DLL 不能直接运行，只支持静态分析。可以先让 AI 静态研究导出表、字符串、函数与汇编、交叉引用和同目录文件，或回到加载它的 EXE 任务开启 Frida 观测。"
+            : "先让 AI 静态研究程序（PE 信息、字符串、函数与汇编、交叉引用、同目录 DLL），形成假设后再打开「Frida」开关调试验证。顶部「静态分析」可切换查看导出表、嵌入资源、覆盖层和同目录 DLL/EXE 等静态信息。";
   const title = pendingReport()
     ? monitorTitle()
     : c.phase === "failed"
@@ -772,15 +1149,22 @@ function intro() {
     <p>${text}</p><div class="note">${hint}</div></div><div id="chat"></div>`;
 }
 function assistant() {
-  return `<section class="assistant" aria-label="对话分析">
-    <div class="card-head">${icon("spark")}<h2>Pi 分析助手</h2><span class="spacer"></span>
+  const isInject = assistantView === "inject";
+  const tab = (id, label) =>
+    `<button type="button" role="tab" aria-selected="${assistantView === id}" class="assistant-tab ${assistantView === id ? "on" : ""}" data-act="assistant-tab" data-assistant="${id}">${icon(id === "inject" ? "binary" : "spark")}${label}</button>`;
+  const suggestions = isInject
+    ? `<div class="suggestions"><button type="button" data-act="inject-prompt" data-text="查看当前任务的注入脚本与打包状态">查看注入状态</button><button type="button" data-act="inject-prompt" data-text="根据静态研究结论，设计并注入一个能验证核心功能的 Frida 脚本">设计注入脚本</button><button type="button" data-act="inject-prompt" data-text="修复打包编译错误">修复打包错误</button></div>`
+    : `<div class="suggestions"><button type="button" data-act="deps">${icon("link")}分析依赖</button><button type="button" data-act="explain">${icon("layers")}解读区段</button><button type="button" data-act="advance">${pendingReport() ? "查看观测" : c.report ? "查看报告" : "继续验证"} ${icon("arrow")}</button></div>`;
+  return `<section class="assistant" aria-label="助手对话">
+    <div class="card-head">${icon("spark")}<h2>Pi 助手</h2><span class="spacer"></span>
     ${pendingReport() ? `<button class="live-badge ${live() ? "running" : ""}" data-act="monitor"><i></i><span>${monitorTitle()}</span><small id="live-count">${live() ? c.dynamic.samples + " 次采样" : "待生成报告"}</small></button>` : ""}
-     ${c ? `<button class="icon" data-act="clear" title="清空对话" aria-label="清空对话">${icon("trash")}</button>` : ""}</div>
+     ${c ? `<button class="icon" data-act="clear" title="清空${assistantLabels[assistantView]}对话" aria-label="清空${assistantLabels[assistantView]}对话">${icon("trash")}</button>` : ""}</div>
+    <div class="assistant-tabs" role="tablist" aria-label="助手切换">${tab("analysis", "分析助手")}${tab("inject", "注入助手")}</div>
     <div class="messages" aria-live="polite">${intro()}</div>
     <div class="compose">
-    ${c ? `<div class="suggestions"><button data-act="deps">${icon("link")}分析依赖</button><button data-act="explain">${icon("layers")}解读区段</button><button data-act="advance">${pendingReport() ? "查看观测" : c.report ? "查看报告" : "继续验证"} ${icon("arrow")}</button></div>` : ""}
-    <form><textarea maxlength="4000" data-case="${esc(c?.id)}" rows="2" aria-label="向 Pi 提问" placeholder="${pendingReport() ? (live() ? "描述操作或已脱敏日志，也可说「我要分析导出功能」开始观察…" : "描述刚才的操作、结果或已脱敏日志…") : c ? "输入问题，或说「查看报告」…" : "可以先写下问题，选择程序后再发送…"}"></textarea>
-    <div class="row"><button class="muted" type="button" data-act="settings">${esc(model ? modelName() : "本地问答 · 连接模型")}</button>${fridaSwitch()}${thinkingSelect()}<span class="spacer"></span><button class="primary send" type="submit" title="${c ? "发送" : "请先选择程序"}" aria-label="发送" ${c ? "" : "disabled"}>${icon("up")}</button></div></form>
+    ${c ? suggestions : ""}
+    <form><div id="attachments" class="attachments" hidden></div><textarea maxlength="4000" data-case="${esc(c?.id)}" rows="2" aria-label="向${assistantLabels[assistantView]}提问" placeholder="${isInject ? (c ? "让注入助手编写/注入 Frida 脚本、注册控制面板，或修复 MinHook 打包编译错误…（可粘贴或添加图片）" : "请先选择程序，再让注入助手编写或打包脚本…") : pendingReport() ? (live() ? "描述操作或已脱敏日志，也可说「我要分析导出功能」开始观察…" : "描述刚才的操作、结果或已脱敏日志…") : c ? "输入问题，或说「查看报告」…（可粘贴或添加图片）" : "可以先写下问题，选择程序后再发送…"}"></textarea>
+    <div class="row"><button class="muted" type="button" data-act="settings">${esc(model ? modelName() : isInject ? "连接模型（注入助手需要）" : "本地问答 · 连接模型")}</button>${fridaSwitch()}${thinkingSelect()}<span class="spacer"></span><button class="icon attach" type="button" data-act="attach" title="添加图片（也可直接粘贴截图）" aria-label="添加图片">${icon("image")}</button><input id="image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden><button class="primary send" type="submit" title="${c ? "发送" : "请先选择程序"}" aria-label="发送" ${c ? "" : "disabled"}>${icon("up")}</button></div></form>
     </div>
   </section>`;
 }
@@ -807,10 +1191,18 @@ function showChat() {
     pick: "选择文件",
     settings: "配置模型",
     watch: "查看功能观察",
+    package: "查看打包会话",
   };
-  $("#chat").innerHTML = chat
-    .map(({ q, a, action, source, time, pending, error, recording }, index) => {
-      const user = q ? `<div class="msg own">${esc(q)}</div>` : "";
+  const inject = assistantView === "inject";
+  const visible = chat
+    .map((turn, index) => ({ turn, index }))
+    .filter(({ turn }) => (inject ? turn.assistant === "inject" : turn.assistant !== "inject"));
+  $("#chat").innerHTML = visible
+    .map(({ turn: { q, a, thinking, images, action, source, time, pending, error, recording }, index }) => {
+      const pics = images?.length
+        ? `<div class="own-pics">${images.map((im) => `<img src="${esc(imageSrc(im))}" alt="${esc(im.name || "图片")}" loading="lazy">`).join("")}</div>`
+        : "";
+      const user = (q ? `<div class="msg own">${esc(q)}</div>` : "") + pics;
       const meta =
         esc(source || "Pi") +
         (time
@@ -821,12 +1213,17 @@ function showChat() {
       const button = labels[action]
         ? `<button class="chat-cta" data-act="chatstep" data-step="${action}">${labels[action]} ${icon("arrow")}</button>`
         : "";
-      return `${user}<div class="turn ${error ? "error" : ""}"><div class="speaker">${icon("spark")}${meta}</div><div class="msg ${pending ? "typing" : ""}">${esc(a)}</div>${recordingSummary(recording)}${button}${error ? `<button class="chat-cta" data-act="retry" data-index="${index}">重试</button>` : ""}</div>`;
+      const think = thinking
+        ? `<details class="think"><summary>${icon("right")}<span class="think-label">深度思考 · ${thinking.length} 字</span></summary><div class="think-text md">${renderMarkdown(thinking)}</div></details>`
+        : "";
+      const shown = pending && !a ? "正在分析…" : a;
+      const content = error || (pending && !a) ? esc(shown) : renderMarkdown(shown);
+      return `${user}<div class="turn ${error ? "error" : ""}"><div class="speaker">${icon("spark")}${meta}</div>${think}<div class="msg ${error ? "" : "md"} ${pending ? "typing" : ""}">${content}</div>${recordingSummary(recording)}${button}${error ? `<button class="chat-cta" data-act="retry" data-index="${index}">重试</button>` : ""}</div>`;
     })
     .join("");
-  $(".assistant").classList.toggle("has-chat", chat.length > 0);
+  $(".assistant").classList.toggle("has-chat", visible.length > 0);
   const list = $(".messages");
-  list.scrollTop = list.scrollHeight;
+  if (list) list.scrollTop = list.scrollHeight;
 }
 function popup(title, body, ok = "", action = "close") {
   modal.innerHTML = `<div class="row"><h2>${title}</h2><span class="spacer"></span><button class="icon" aria-label="关闭" data-act="close">${icon("close")}</button></div>${body}
@@ -971,54 +1368,147 @@ function updateWatchCounters() {
     $("#watch-updated").textContent = "最后更新 " + (a.lastSampleAt ? new Date(a.lastSampleAt).toLocaleTimeString("zh-CN", { hour12: false }) : "—");
 }
 function updateLive(result) {
-  if (!live() || !result.dynamic) return;
-  const diff = result.dynamic.samples - c.dynamic.samples;
-  if (diff < 0) return;
-  const changed = JSON.stringify(c.dynamic.last) !== JSON.stringify(result.dynamic.last);
-  const watchChanged = result.watch !== undefined && watchSignature(data.watch) !== watchSignature(result.watch);
-  const injChanged =
-    result.injections !== undefined && JSON.stringify(c.injections ?? null) !== JSON.stringify(result.injections);
-  c.dynamic = result.dynamic;
-  data.comparison = result.comparison;
+  if (!c || (result.id && result.id !== c.id)) return;
+  const liveNow = live() && !!result.dynamic;
+  if (liveNow && result.dynamic.samples < c.dynamic.samples) return;
+  const prevPkg = c.packaging;
+  const pkgChanged = result.packaging !== undefined && JSON.stringify(prevPkg ?? null) !== JSON.stringify(result.packaging);
+  const injChanged = result.injections !== undefined && JSON.stringify(c.injections ?? null) !== JSON.stringify(result.injections);
+  const changed = liveNow && JSON.stringify(c.dynamic.last) !== JSON.stringify(result.dynamic.last);
+  const watchChanged = liveNow && result.watch !== undefined && watchSignature(data.watch) !== watchSignature(result.watch);
+  if (liveNow) {
+    c.dynamic = result.dynamic;
+    data.comparison = result.comparison;
+  }
   if (result.watches) c.watches = result.watches;
   if (result.idle) c.idle = result.idle;
   if (result.watch !== undefined) data.watch = result.watch;
   if (result.autoReview) c.autoReview = result.autoReview;
-  if (result.injections !== undefined) c.injections = result.injections;
-  if (result.phase !== c.phase) {
+  if (result.injections !== undefined) {
+    c.injections = result.injections;
+    reconcileScripts(c.injections?.scripts ?? []);
+  }
+  if (result.packaging !== undefined) c.packaging = result.packaging;
+  if (liveNow && result.phase !== c.phase) {
     c.phase = result.phase;
     const item = data.history.find((h) => h.id === c.id);
     if (item) item.phase = c.phase;
     render();
     return;
   }
-  const badge = $(".live-badge");
-  if (badge) badge.classList.remove("stale");
-  if ($("#live-count")) $("#live-count").textContent = c.dynamic.samples + " 次采样";
-  if ($("#sample-count")) $("#sample-count").textContent = sampleText();
-  if ($("#elapsed")) $("#elapsed").textContent = c.dynamic.elapsed + " ms";
-  updateWatchCounters();
+  if (liveNow) {
+    const badge = $(".live-badge");
+    if (badge) badge.classList.remove("stale");
+    if ($("#live-count")) $("#live-count").textContent = c.dynamic.samples + " 次采样";
+    if ($("#sample-count")) $("#sample-count").textContent = sampleText();
+    if ($("#elapsed")) $("#elapsed").textContent = c.dynamic.elapsed + " ms";
+    updateWatchCounters();
+  }
   if (changed || watchChanged || injChanged) {
     const summary = document.createElement("div");
     summary.innerHTML = intro();
     $(".summary")?.replaceWith(summary.firstElementChild);
+  }
+  if ((changed || watchChanged || injChanged || pkgChanged) && view === "frida") {
     const body = $(".inspector-body");
     const offset = body?.scrollTop || 0;
+    const logs = panelLogPositions();
     showResult();
+    restorePanelLogs(logs);
     if (body) body.scrollTop = offset;
   }
+  if (pkgChanged) {
+    const prevStatus = prevPkg?.status;
+    const nextStatus = c.packaging?.status;
+    if (prevStatus !== nextStatus && ["ready", "failed"].includes(nextStatus)) void refreshPackageChat(c.id);
+  }
 }
+async function refreshPackageChat(id) {
+  if (refreshingPkgChat || answering) return;
+  refreshingPkgChat = true;
+  try {
+    const x = await api("state", { id });
+    if (c?.id !== id) return;
+    data.history = x.history ?? data.history;
+    data.comparison = x.comparison ?? data.comparison;
+    data.watch = x.watch ?? data.watch;
+    c = x.record;
+    chat = c.chat ?? [];
+    model = activeModel();
+    if ($("#chat")) {
+      const summary = document.createElement("div");
+      summary.innerHTML = intro();
+      $(".summary")?.replaceWith(summary.firstElementChild);
+      showChat();
+    }
+  } catch {
+  } finally {
+    refreshingPkgChat = false;
+  }
+}
+// 实时更新：优先使用 SSE 流（服务端在采样、脚本事件或打包进度产生时立即推送），断开时回退到轮询。
+let sse = null,
+  sseOpen = false,
+  sseCase = "";
+function closeStream() {
+  if (sse) sse.close();
+  sse = null;
+  sseOpen = false;
+  sseCase = "";
+}
+function syncStream() {
+  if (typeof EventSource === "undefined") return;
+  const want = c ? c.id : "";
+  if (sse && sseCase === want) return;
+  closeStream();
+  sseCase = want;
+  if (!want) return;
+  const token = $('meta[name="local"]').content;
+  const es = new EventSource("/events?case=" + encodeURIComponent(want) + "&token=" + encodeURIComponent(token));
+  sse = es;
+  es.onopen = () => {
+    if (sse === es) sseOpen = true;
+  };
+  es.onerror = () => {
+    if (sse === es) sseOpen = false;
+  };
+  es.onmessage = (ev) => {
+    if (sse !== es || c?.id !== want) return;
+    let result;
+    try {
+      result = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    void applyLive(result);
+  };
+}
+async function applyLive(result) {
+  if (!result || c?.id !== result.id) return;
+  if (result.phase !== c.phase) {
+    if (answering || busy) return;
+    const id = c.id;
+    try {
+      const state = await api("state", { id });
+      if (!busy && c?.id === id) load(state);
+    } catch {}
+    return;
+  }
+  updateLive(result);
+}
+const packagingBusy = () => !!c?.packaging && ["preparing", "converting", "building"].includes(c.packaging.status);
 async function pollObservation() {
-  if (!live() || polling || (busy && !answering)) return;
+  if ((!live() && !packagingBusy()) || polling || (busy && !answering) || sseOpen) return;
   const id = c.id;
   polling = true;
   try {
     const result = await api("poll", { id });
-    if (c?.id !== id || !live() || (busy && !answering)) return;
+    if (c?.id !== id || (busy && !answering)) return;
+    if (!live() && !packagingBusy()) return;
     if (result.phase !== c.phase) {
       if (answering) return;
       const state = await api("state", { id });
-      if (!busy && c?.id === id && live()) load(state);
+      if (!busy && c?.id === id) load(state);
     } else updateLive(result);
   } catch {
     if (live() && c.id === id) {
@@ -1034,18 +1524,105 @@ setInterval(pollObservation, 2000);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) void pollObservation();
 });
-async function ask(q) {
-  if (!q.trim() || busy || !c) return;
-  const msg = { q: q.trim(), a: "正在分析…", pending: true };
+async function ask(q, images = []) {
+  const text = String(q ?? "").trim();
+  if ((!text && !images.length) || busy || !c) return;
+  const assistant = assistantView;
+  if (assistant === "inject" && !model) {
+    toast("注入助手需要先连接模型：请点击模型设置配置并连接服务。");
+    return;
+  }
+  if (images.length && !model) {
+    toast("发送图片需要先连接支持图片输入的模型。");
+    return;
+  }
+  const msg = {
+    q: text || "请查看图片",
+    a: "",
+    pending: true,
+    ...(assistant === "inject" ? { assistant: "inject" } : {}),
+    ...(images.length ? { images: images.map((im) => ({ preview: im.preview, name: im.name })) } : {}),
+    stream: { text: "", thinkingText: "", tool: "" },
+  };
   chat = [...chat, msg];
+  assistantDrafts[assistant] = "";
+  attachments = [];
+  renderAttachments();
   $("textarea").value = "";
   $(".send").disabled = true;
   answering = true;
   document.body.classList.add("busy");
   busy = true;
   showChat();
+  // 流式渲染：模型增量直接写入当前待回复气泡（Markdown 实时渲染），思考内容实时写入默认折叠的详情块。
+  const turn = document.querySelector("#chat .turn:last-child");
+  const bubble = turn?.querySelector(".msg");
+  const think = document.createElement("details");
+  think.className = "think";
+  think.hidden = true;
+  think.innerHTML = `<summary>${icon("right")}<span class="think-label">深度思考</span></summary><div class="think-text md"></div>`;
+  const thinkLabel = think.querySelector(".think-label");
+  const thinkText = think.querySelector(".think-text");
+  if (turn && bubble) turn.insertBefore(think, bubble);
+  const status = document.createElement("div");
+  status.className = "stream-status";
+  status.hidden = true;
+  turn?.appendChild(status);
+  let frame = 0;
+  const paint = () => {
+    frame = 0;
+    if (!bubble || !bubble.isConnected) return;
+    const text = msg.stream.text;
+    const thinking = msg.stream.thinkingText;
+    if (text) {
+      bubble.innerHTML = renderMarkdown(text);
+      bubble.classList.add("md");
+    } else {
+      bubble.textContent = thinking ? "正在思考…" : assistant === "inject" ? "正在处理…" : "正在分析…";
+      bubble.classList.remove("md");
+    }
+    bubble.classList.toggle("typing", !text);
+    think.hidden = !thinking;
+    if (thinking) {
+      thinkLabel.textContent = (text ? "深度思考" : "正在深度思考") + " · " + thinking.length + " 字";
+      thinkText.innerHTML = renderMarkdown(thinking);
+      thinkText.scrollTop = thinkText.scrollHeight;
+    }
+    status.textContent = msg.stream.tool;
+    status.hidden = !msg.stream.tool;
+    const list = $(".messages");
+    if (list) list.scrollTop = list.scrollHeight;
+  };
+  const onStream = (event) => {
+    if (event.type === "message_start") {
+      msg.stream.text = "";
+      msg.stream.tool = "";
+    } else if (event.type === "text") {
+      msg.stream.text += event.delta || "";
+    } else if (event.type === "thinking") {
+      msg.stream.thinkingText += event.delta || "";
+    } else if (event.type === "tool_start") {
+      msg.stream.tool = "正在调用工具：" + (event.name || "");
+    } else if (event.type === "tool_end") {
+      msg.stream.tool = (event.isError ? "工具出错：" : "工具完成：") + (event.name || "");
+    } else return;
+    msg.a = msg.stream.text;
+    if (!frame) frame = requestAnimationFrame(paint);
+  };
+  paint();
   try {
-    const result = await api("ask", { id: c.id, question: q, model });
+    const result = await streamAsk(
+      {
+        id: c.id,
+        question: text,
+        model,
+        assistant,
+        ...(images.length
+          ? { images: images.map(({ data, mime, name }) => ({ data, mimeType: mime, name })) }
+          : {}),
+      },
+      onStream,
+    );
     chat = result.chat;
     c.chat = chat;
     updateLive(result);
@@ -1072,11 +1649,13 @@ async function ask(q) {
     if (entry) entry.turns = chat.length;
     history();
   } catch (e) {
+    if (msg.stream.thinkingText) msg.thinking = msg.stream.thinkingText;
     msg.a = e.message;
     msg.error = true;
     msg.pending = false;
     msg.action = "settings";
   } finally {
+    if (frame) cancelAnimationFrame(frame);
     answering = false;
     busy = false;
     document.body.classList.remove("busy");
@@ -1135,24 +1714,52 @@ async function setThinking(level) {
   }
 }
 document.addEventListener("change", (e) => {
+  if (e.target.id === "image-input") {
+    void addImages(e.target.files || []);
+    e.target.value = "";
+    return;
+  }
+  if (e.target.matches?.("[data-script-select]")) {
+    const id = e.target.dataset.scriptSelect;
+    if (e.target.checked) selectedScripts.add(id);
+    else selectedScripts.delete(id);
+    e.target.closest(".script-item")?.classList.toggle("on", e.target.checked);
+    updatePackageCard();
+    return;
+  }
   if (e.target.id === "fridaReview") $("#fridaReviewOptions").hidden = !e.target.checked;
   if (e.target.id === "mod-changes") applyModuleFilter();
   if (e.target.id === "autoReview") toggleAutoReview(e.target);
   if (e.target.id === "thinking-level") setThinking(e.target.value);
   if (e.target.id === "frida-switch") void toggleFrida(e.target);
 });
+document.addEventListener("paste", (e) => {
+  if (!e.target.matches?.(".compose textarea")) return;
+  const files = [...(e.clipboardData?.items || [])]
+    .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+    .map((item) => item.getAsFile())
+    .filter(Boolean);
+  if (files.length) void addImages(files);
+});
 document.addEventListener("input", (e) => {
   if (e.target.id === "mod-search") applyModuleFilter();
+  if (e.target.id === "package-port") {
+    const n = Number(e.target.value);
+    if (Number.isInteger(n) && n >= 1024 && n <= 65535) packagePort = n;
+    return;
+  }
+  if (e.target.matches?.(".compose textarea")) assistantDrafts[assistantView] = e.target.value;
 });
-$("#filter").oninput = history;
+const filterInput = $("#filter");
+if (filterInput) filterInput.oninput = history;
 document.addEventListener("submit", (e) => {
   e.preventDefault();
-  ask($("textarea").value);
+  ask($("textarea").value, attachments.slice());
 });
 document.addEventListener("keydown", (e) => {
   if (e.target.matches(".compose textarea") && e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
-    ask(e.target.value);
+    ask(e.target.value, attachments.slice());
   }
   if (e.key === "Escape" && compactSidebar.matches) document.body.classList.add("hide");
 });
@@ -1180,6 +1787,8 @@ document.addEventListener("click", async (e) => {
     return;
   }
   if (a === "tab" || a === "monitor") {
+    if (b.matches(".live-badge")) view = "frida";
+    else if (b.matches(".recorded")) view = "records";
     openPanel();
     return;
   }
@@ -1187,23 +1796,129 @@ document.addEventListener("click", async (e) => {
     openPanel(b.dataset.target);
     return;
   }
+  if (a === "view") {
+    view = panelViews[b.dataset.view] ? b.dataset.view : "static";
+    panelOpen = true;
+    syncPanels();
+    syncViewTabs();
+    const inspector = $(".inspector-body");
+    if (inspector) inspector.scrollTop = 0;
+    showResult();
+    return;
+  }
   if (busy) {
     if (a === "finish" && answering) toast("正在等待 AI 回复，请在本轮结束后停止观测。");
+    if (a === "panel-trigger") toast("工作台正忙，请稍后再触发面板按钮。");
     return;
   }
   if (compactSidebar.matches && b.closest("aside") && a !== "search") document.body.classList.add("hide");
+  if (a === "assistant-tab") {
+    const target = b.dataset.assistant === "inject" ? "inject" : "analysis";
+    if (target === assistantView) return;
+    saveDraft();
+    assistantView = target;
+    render();
+    $("textarea").focus({ preventScroll: true });
+    return;
+  }
+  if (a === "inject-prompt") {
+    assistantDrafts.inject = b.dataset.text || "";
+    if ($("textarea")) {
+      $("textarea").value = assistantDrafts.inject;
+      $("textarea").focus();
+    }
+    return;
+  }
+  if (a === "select-all-scripts" || a === "select-none-scripts") {
+    const scripts = c?.injections?.scripts ?? [];
+    selectedScripts = new Set(a === "select-all-scripts" ? scripts.map((v) => v.id) : []);
+    refreshFridaPreservingScroll();
+    return;
+  }
+  if (a === "package-start") {
+    if (!c) return;
+    if (!model) {
+      toast("开启打包会话需要先连接模型：请先在模型设置中配置并连接服务。");
+      return;
+    }
+    const scripts = selectedScriptIds();
+    if (!scripts.length) {
+      toast("请先在上方「注入脚本」中勾选至少一个脚本。");
+      return;
+    }
+    const port = Number($("#package-port")?.value ?? packagePort);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      toast("WebSocket 端口应为 1024–65535 之间的整数。");
+      return;
+    }
+    packagePort = port;
+    await task("注入助手正在把选中的脚本转换为 MinHook DLL…", async () => {
+      const x = await api("package-start", { id: c.id, scripts, port, model });
+      load(x);
+      openPanel("package-card");
+      toast("打包会话已开启：注入助手在后台转换并编译，进度实时显示在打包卡片。");
+    });
+    return;
+  }
+  if (a === "package-build") {
+    if (!c) return;
+    await task("正在用当前 hooks.gen.cpp 重新编译 MinHook DLL…", async () => {
+      const x = await api("package-build", { id: c.id });
+      load(x);
+      openPanel("package-card");
+      toast(x.record?.packaging?.status === "ready" ? "重新编译成功：TracePiHooks.dll 已更新。" : "重新编译失败，请查看打包卡片中的错误。");
+    });
+    return;
+  }
+  if (a === "download-package") {
+    if (!c || c.packaging?.status !== "ready" || !c.packaging.dllFile) return toast("打包会话尚未生成可下载的 DLL。");
+    const link = document.createElement("a");
+    link.href = "/package/" + encodeURIComponent(c.id) + ".dll";
+    link.download = "TracePiHooks-" + c.id.slice(0, 8) + "-" + c.packaging.arch + ".dll";
+    link.click();
+    toast("已请求下载，项目内副本位于 cases/" + c.id + "/package/" + c.packaging.dllFile);
+    return;
+  }
+  if (a === "fix-package") {
+    if (!c) return;
+    const p = c.packaging;
+    saveDraft();
+    assistantView = "inject";
+    const arch = c.sample.arch;
+    const port = p?.port ?? packagePort;
+    assistantDrafts.inject =
+      p?.status === "failed"
+        ? `请检查当前任务的 MinHook 打包会话（cases/${c.id}/package）编译错误并修复：\n${String(p.error || "编译失败").slice(0, 600)}\n\n请读取 cases/${c.id}/package/ 下的 hooks.gen.cpp、package.json 与 build.log，修复后运行 node packager.mjs build "cases/${c.id}/package" ${arch} ${port} 重新编译，并说明修改内容。`
+        : `请查看当前任务的 MinHook 打包会话（cases/${c.id}/package），检查 hooks.gen.cpp 的钩子与动作实现并说明或调整；如需修改请直接编辑，然后运行 node packager.mjs build "cases/${c.id}/package" ${arch} ${port} 重新编译。`;
+    render();
+    openPanel("package-card");
+    $("textarea").focus({ preventScroll: true });
+    return;
+  }
   if (a === "chatstep") {
     a = b.dataset.step;
+    if (a === "package") {
+      openPanel("package-card");
+      return;
+    }
     if (["static", "dynamic", "report", "watch"].includes(a)) {
       openPanel({ static: "sections-card", dynamic: "dynamic-card", report: "report-card", watch: "watch-card" }[a]);
       return;
     }
     if (a === "run") {
-      openPanel();
       fridaConfirm();
       return;
     }
     if (a === "pick") a = "new";
+  }
+  if (a === "attach") {
+    $("#image-input")?.click();
+    return;
+  }
+  if (a === "unattach") {
+    attachments.splice(Number(b.dataset.i), 1);
+    renderAttachments();
+    return;
   }
   if (a === "service") {
     drafts[setupKind] = readFields();
@@ -1222,9 +1937,15 @@ document.addEventListener("click", async (e) => {
     return;
   }
   if (a === "retry") {
-    const q = chat[Number(b.dataset.index)].q;
+    const item = chat[Number(b.dataset.index)];
+    const imgs = (item?.images || [])
+      .filter((im) => im.preview)
+      .map((im) => {
+        const mime = (/^data:([^;]+);/.exec(im.preview) || [])[1] || "image/png";
+        return { name: im.name, mime, data: im.preview.slice(im.preview.indexOf(",") + 1), preview: im.preview };
+      });
     chat = chat.filter((v, i) => i !== Number(b.dataset.index));
-    ask(q);
+    ask(item?.q, imgs);
     return;
   }
   if (a === "tests-gen") {
@@ -1329,6 +2050,20 @@ document.addEventListener("click", async (e) => {
     if (!c) return;
     const name = b.dataset.name;
     await task("正在静态分析 " + name + "…", async () => load(await api("sibling", { id: c.id, name })));
+  } else if (a === "panel-trigger") {
+    if (!c || !live()) return;
+    const script = b.dataset.script,
+      action = b.dataset.action;
+    const label = b.textContent.trim();
+    b.disabled = true;
+    try {
+      await api("panel-trigger", { id: c.id, script, action });
+      toast("已触发面板按钮：" + (label || action));
+    } catch (err) {
+      toast(err.message || "触发面板按钮失败");
+    } finally {
+      if (b.isConnected) b.disabled = false;
+    }
   } else if (a === "frida-elevate") {
     if (!c) return;
     const id = c.id;
@@ -1349,6 +2084,7 @@ document.addEventListener("click", async (e) => {
     await task(review.model ? "Pi 正在核对静态证据，随后启动 Frida…" : "Frida 正在启动程序…", async () => {
       const x = await api("observe", { id, sha, confirm: true, ...review });
       load(x);
+      openPanel("dynamic-card");
       toast(
         x.record.error
           ? "启动失败，请检查右侧提示。"
@@ -1372,35 +2108,39 @@ document.addEventListener("click", async (e) => {
     }
   } else if (a === "explain" || a === "deps") ask(a === "deps" ? "查看依赖摘要" : "解读区段分布");
   else if (a === "clear") {
-    if (!chat.length) return toast("当前任务还没有对话。");
+    const inject = assistantView === "inject";
+    const hasVisible = chat.some((t) => (inject ? t.assistant === "inject" : t.assistant !== "inject"));
+    if (!hasVisible) return toast(assistantLabels[assistantView] + "还没有对话。");
     popup(
-      "清空当前对话？",
-      "<p>将清除当前任务的聊天和提问历史。已整理的功能文档、调用记录、报告和分析证据会保留。</p>",
+      "清空" + assistantLabels[assistantView] + "对话？",
+      "<p>将清除当前任务中" + assistantLabels[assistantView] + "的聊天和提问历史。另一个助手的对话、功能文档、调用记录、报告、注入脚本和打包记录都会保留。</p>",
       "清空对话",
       "clear-confirm",
     );
   } else if (a === "clear-confirm") {
     modal.close();
+    const assistant = assistantView;
     await task("正在清空…", async () => {
-      const result = await api("clear", { id: c.id });
+      const result = await api("clear", { id: c.id, assistant });
       chat = result.chat;
       c.chat = chat;
-      showChat();
+      if (assistantView === assistant) showChat();
       const entry = data.history.find((item) => item.id === c.id);
-      if (entry) entry.turns = 0;
+      if (entry) entry.turns = chat.length;
       history();
-      toast("当前任务的对话已清空");
+      toast(assistantLabels[assistant] + "的对话已清空");
     });
   } else if (a === "settings") settings();
   else if (a === "help")
     popup(
       "使用 TracePi",
-      `<p><strong>1　静态分析</strong><br>点击「新建分析」选择本机 EXE 或 DLL，样本大小不设限制。此阶段只读取文件。点击色块定位区段，展开导入库查看符号；「导出表」列出 DLL/EXE 的导出符号；「资源与同目录文件」列出嵌入资源（以 MZ/PE 头开头的会标记为疑似嵌入 DLL/EXE）、PE 末尾覆盖层，以及同目录的 DLL/EXE/资源文件，并与导入表、运行时模块对照，DLL/EXE 可点「分析」单独打开静态信息。DLL 不能直接运行，只支持静态分析。</p>
-  <p><strong>2　Frida 开关</strong><br>聊天框下方的「Frida」开关用于启动和停止观测。打开后核对程序路径并确认，即在本机直接运行程序并启动 Frida，无沙箱，仅运行可信且获授权的程序；再次关闭会停止观测并生成报告（默认保留程序运行）。若程序清单要求管理员权限（requireAdministrator），打开 Frida 开关时会弹出 UAC 请求以管理员身份重新启动 TracePi 并回到当前任务（也可关闭 TracePi 后右键「启动工作台.cmd」以管理员身份运行）。只要没有手动停止且目标程序仍在运行，观测会一直存在：会话意外断开或 TracePi 重启后会自动重新连接到同一进程继续观测。任务不会锁定：生成报告后重新打开「Frida」开关可再次确认运行并在同一任务里继续观测，停止时会按最新记录重新生成报告并更新测试结果。</p>
-  <p><strong>3　Frida 注入</strong><br>Frida 运行期间注入自动开启：连接模型后，主聊天可以直接编写 Frida 脚本并通过 frida_inject 注入当前进程，动态获取函数调用、入参、返回值等数据。模型编写的脚本会在目标进程内执行，请先核对脚本内容；脚本错误不影响观测，观测结束后只能查看已回传的数据。</p>
+      `<p><strong>1　静态分析（静态研究优先）</strong><br>顶部「静态分析」按钮把右侧面板切换到静态分析视图；点击「新建分析」选择本机 EXE 或 DLL，样本大小不设限制。此阶段只读取文件。点击色块定位区段，展开导入库查看符号；「导出表」列出 DLL/EXE 的导出符号；「资源与同目录文件」列出嵌入资源（以 MZ/PE 头开头的会标记为疑似嵌入 DLL/EXE）、PE 末尾覆盖层，以及同目录的 DLL/EXE/资源文件，并与导入表、运行时模块对照，DLL/EXE 可点「分析」单独打开静态信息。连接模型后，可让 AI 通过 shell 运行 worker.py 的静态研究命令（peinfo/strings/functions/disasm/xrefs：PE/编译信息与 PDB、字符串搜索、函数列表、反汇编与交叉引用），并能以同目录伴随 DLL/EXE 为目标做同样的静态研究。工作流是先完成静态研究形成假设，再用 Frida 调试和验证运行时行为。DLL 不能直接运行，只支持静态分析。</p>
+  <p><strong>2　Frida 开关（调试与验证）</strong><br>聊天框下方的「Frida」开关用于启动和停止观测，是静态研究之后的调试验证手段：AI 会先静态定位候选函数、字符串和 API，再注入调试脚本核对。打开后核对程序路径并确认，即在本机直接运行程序并启动 Frida，无沙箱，仅运行可信且获授权的程序；再次关闭会停止观测并生成报告（默认保留程序运行）。若程序清单要求管理员权限（requireAdministrator），打开 Frida 开关时会弹出 UAC 请求以管理员身份重新启动 TracePi 并回到当前任务（也可关闭 TracePi 后右键「启动工作台.cmd」以管理员身份运行）。只要没有手动停止且目标程序仍在运行，观测会一直存在：会话意外断开或 TracePi 重启后会自动重新连接到同一进程继续观测。任务不会锁定：生成报告后重新打开「Frida」开关可再次确认运行并在同一任务里继续观察，停止时会按最新记录重新生成报告并更新测试结果。</p>
+  <p><strong>3　Frida 注入与控制面板</strong><br>顶部「Frida 注入」按钮把右侧面板切换到 Frida 注入视图，集中显示 Frida 动态观测、模块清单、注入脚本和控制面板。Frida 运行期间注入自动开启：连接模型后，主聊天可以直接编写 Frida 脚本并通过 frida_inject 注入当前进程，脚本用 send() 回传的数据会实时流式显示在该页面，不限制条数或长度。AI 可参照模板 templates/frida-panel.js 编写脚本，注入测试通过后把正在运行的脚本注册为控制面板：面板实时显示该脚本的日志，并提供触发按钮调用脚本里的处理函数，结果同样作为日志回传。模型编写的脚本会在目标进程内执行，请先核对脚本内容；脚本错误不影响观测，观测结束后只能查看已回传的数据。右侧脚本列表会显示每个脚本的用途、状态和源码，可勾选脚本用于 MinHook 打包。</p>
+  <p><strong>6　两个助手页签与 MinHook 打包</strong><br>页面上方是「分析助手」与「注入助手」两个助手页签，各自保存独立的对话历史：分析助手负责静态研究、Frida 调试验证、功能观察和报告；注入助手负责编写/注入 Frida 脚本、注册控制面板，以及处理 MinHook 打包会话。在右侧「Frida 注入」视图勾选一个或多个脚本并点击「开启打包会话」，注入助手会把选中的 Frida 脚本转换为 MinHook 原生钩子源码 hooks.gen.cpp，并编译为 <code>TracePiHooks.dll</code>（需要项目 .venv 中的 ziglang；仅支持 x64 / x86 样本）。DLL 内置 WebSocket 服务（默认端口 17654，仅监听 127.0.0.1），加载到目标进程后自动启动，外部客户端可发送 JSON 命令（list/enable/disable/action/events/ping）管理或触发钩子，钩子数据会以 event 消息推送，并支持 events 命令补读最多 512 条环形缓存。打包失败时可点「重新编译」，或点「让注入助手修复」切换到注入助手让它读取源码与编译日志排查。</p>
   <p><strong>4　持续功能观察</strong><br>Frida 观测中，在聊天里说出想研究的功能，例如“我要分析导出 PDF 功能”。工作台立即取新快照作为基线，之后后台持续采样并把相邻快照的模块差异写入功能观察表（时间相关，待验证，不等于函数调用）。说“重点看打印相关的变化”可生成新版筛选规则，“再测一次导出 PDF”归档新一轮，“现在分析打印功能”切换目标，“这项操作完成了”结束当前时段并保留 Frida 会话。周期约 2 秒，与页面是否打开无关。</p>
   <p><strong>5　测试与 DLL、测试页面</strong><br>在右侧面板生成观测报告后，从同一份记录生成测试用例（AI 提案或本地默认），结果分为通过、有差异、证据不足；还可把固定的比较规则编译为托管类库 TracePiChecks.dll 与独立测试程序并打开只读独立测试页，支持模块搜索与“仅看变化”筛选。重新观测并停止后，测试结果会按最新记录自动更新。</p>
-  <p><strong>逆向报告</strong><br>停止观测后保存到项目 cases 目录，可预览或导出 Markdown，报告会附上功能观察、注入采集与测试结果。</p><p>在中间连续提问，右侧面板按顺序展示观测、功能观察、记录、静态信息、测试与报告。试试“查看依赖摘要”“继续验证”“下载报告”。模型设置支持 OpenAI 和 Anthropic 接口，未连接时使用本地规则。</p>`,
+  <p><strong>逆向报告</strong><br>停止观测后保存到项目 cases 目录，可预览或导出 Markdown，报告会附上功能观察、注入采集与测试结果。</p><p>在中间连续提问；顶部按钮切换右侧面板的三个视图：「静态分析」（区段、导入表、文件信息、导出表、资源与同目录文件、静态研究说明）、「Frida 注入」（动态观测、注入日志与控制面板）、「记录与报告」（功能文档与调用记录、测试和报告）。对话回复与思考过程用 Markdown 渲染，思考内容默认折叠可展开；输入框可点击图片按钮或粘贴截图（每条最多 4 张），图片随问题发送给支持图片输入的模型，并保存在任务目录供以后查看。试试“先静态研究入口函数”“搜索字符串并找到引用函数”“查看依赖摘要”“继续验证”“下载报告”；在注入助手页签可让它编写 Frida 脚本、注册控制面板或修复打包错误。模型设置支持 OpenAI 和 Anthropic 接口，分析助手未连接时使用本地规则，注入助手需要连接模型。</p>`,
     );
 });
 try {

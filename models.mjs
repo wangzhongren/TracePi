@@ -136,10 +136,11 @@ function provider(profile, reasoning = false) {
     id: name,
     name,
     reasoning,
-    input: ["text"],
+    input: ["text", "image"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 32768,
-    maxTokens: 4096,
+    // 不设人为的上下文与输出上限：回答长度交给模型和网关自身的限制，避免被固定 token 数截断。
+    contextWindow: 1_000_000,
+    maxTokens: 1_000_000,
     ...(kind === "openai" && new URL(baseUrl).hostname !== "api.openai.com"
       ? {
           compat: {

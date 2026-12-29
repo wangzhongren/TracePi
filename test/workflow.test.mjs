@@ -391,6 +391,7 @@ test("real Pi session, skill expansion and tool round trip with an offline model
     assert.ok(model);
     let turns = 0,
       skill = false,
+      staticSkill = false,
       received = false;
     pi.session.modelRuntime.streamSimple = (m, context) => {
       const stream = createAssistantMessageEventStream();
@@ -400,6 +401,13 @@ test("real Pi session, skill expansion and tool round trip with an offline model
           i.role === "user" &&
           JSON.stringify(i).includes("高熵不能单独证明加壳") &&
           JSON.stringify(i).includes("reverse_evidence"),
+      );
+      staticSkill ||= context.messages.some(
+        (i) =>
+          i.role === "user" &&
+          JSON.stringify(i).includes("先静态研究") &&
+          JSON.stringify(i).includes("Frida 是调试和验证工具") &&
+          JSON.stringify(i).includes("worker.py"),
       );
       received ||= context.messages.some(
         (i) => i.role === "toolResult" && JSON.stringify(i).includes("GetSystemMetrics"),
@@ -432,6 +440,7 @@ test("real Pi session, skill expansion and tool round trip with an offline model
     const answer = await pi.ask(c, "分析入口", model);
     assert.equal(answer, "offline-ok");
     assert.ok(skill && received && turns === 2, JSON.stringify({ skill, received, turns }));
+    assert.ok(staticSkill, "skill should teach static-first analysis and Frida debugging");
   } finally {
     pi.session.dispose();
   }

@@ -284,3 +284,160 @@ test("Pi automatically maintains one feature and its calls during observation ac
   assert.deepEqual(restored.calls, b.calls);
   assert.deepEqual(restored.chat, []);
 });
+
+test("chat asks stream tokens incrementally and remove the output token cap", async (t) => {
+  const bodies = [];
+  const gateway = createServer(async (req, res) => {
+    let raw = "";
+    for await (const b of req) raw += b;
+    const body = JSON.parse(raw);
+    bodies.push(body);
+    if (body.model === "fail") {
+      res.writeHead(401);
+      res.end(JSON.stringify({ error: { message: fake } }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    const send = (event) => res.write("event: " + event.type + "\ndata: " + JSON.stringify(event) + "\n\n");
+    send({
+      type: "message_start",
+      message: {
+        id: "msg_stream",
+        type: "message",
+        role: "assistant",
+        model: body.model,
+        content: [],
+        stop_reason: null,
+        usage: { input_tokens: 1, output_tokens: 0 },
+      },
+    });
+    send({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } });
+    send({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "先核对静态证据。" } });
+    send({ type: "content_block_stop", index: 0 });
+    send({ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } });
+    for (const part of ["第一段", "增量", "输出"]) {
+      send({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: part } });
+      await new Promise((ok) => setTimeout(ok, 40));
+    }
+    send({ type: "content_block_stop", index: 1 });
+    send({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 3 } });
+    send({ type: "message_stop" });
+    res.end();
+  });
+  await new Promise((ok) => gateway.listen(0, "127.0.0.1", ok));
+  t.after(() => gateway.close());
+  const baseUrl = "http://127.0.0.1:" + gateway.address().port + "/v1";
+  const folder = join(dir, "stream");
+  const instance = await start({ dir: folder });
+  const { origin, pi, server: app } = instance;
+  t.after(() => {
+    app.close();
+    pi.session.dispose();
+  });
+  const html = await (await fetch(origin)).text();
+  const token = html.match(/name="local" content="([^"]+)"/)[1];
+  const headers = { "Content-Type": "application/json", Origin: origin, "X-TracePi": token };
+  const post = async (op, fields = {}) => {
+    const r = await fetch(origin + "/api", { method: "POST", headers, body: JSON.stringify({ op, ...fields }) });
+    const result = await r.json();
+    assert.ok(r.ok, result.error);
+    return result;
+  };
+  const { record } = await post("demo");
+  const saved = await post("settings", {
+    config: { kind: "anthropic", key: fake, name: "stream-model", baseUrl },
+  });
+  const askStream = async (fields) => {
+    const r = await fetch(origin + "/api", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ op: "ask", stream: true, id: record.id, model: saved.active, question: "流式输出测试", ...fields }),
+    });
+    assert.ok(r.ok);
+    assert.match(r.headers.get("content-type"), /application\/x-ndjson/);
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    const events = [];
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let i;
+      while ((i = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, i).trim();
+        buffer = buffer.slice(i + 1);
+        if (line) events.push(JSON.parse(line));
+      }
+    }
+    return events;
+  };
+  const events = await askStream();
+  assert.deepEqual(
+    events.filter((e) => e.type === "text").map((e) => e.delta),
+    ["第一段", "增量", "输出"],
+  );
+  assert.equal(
+    events
+      .filter((e) => e.type === "thinking")
+      .map((e) => e.delta)
+      .join(""),
+    "先核对静态证据。",
+  );
+  const final = events.at(-1);
+  assert.equal(final.type, "result");
+  assert.equal(final.result.answer, "第一段增量输出");
+  assert.equal(final.result.chat.at(-1).a, "第一段增量输出");
+  assert.equal(final.result.chat.at(-1).thinking, "先核对静态证据。");
+  assert.ok(!JSON.stringify(events).includes(fake));
+  // 请求中不再出现 4096 的输出上限，思考预算也不再被 4096 挤压。
+  assert.ok(bodies.at(-1).max_tokens > 500000, "max_tokens=" + bodies.at(-1).max_tokens);
+  assert.ok(bodies.at(-1).thinking.budget_tokens > 4096, JSON.stringify(bodies.at(-1).thinking));
+  const restored = await post("state", { id: record.id });
+  assert.equal(restored.record.chat.at(-1).a, "第一段增量输出");
+  assert.equal(restored.record.chat.at(-1).thinking, "先核对静态证据。");
+  const plain = await post("ask", { id: record.id, question: "非流式请求也保存思考内容", model: saved.active });
+  assert.equal(plain.chat.at(-1).thinking, "先核对静态证据。");
+
+  // 发送图片：请求里带 image 内容块，图片保存到任务目录并可经本地令牌读取。
+  const png =
+    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4z/D/PwMYAgkAN9YH+VOs9EoAAAAASUVORK5CYII=";
+  const withImage = await askStream({
+    question: "这张图片里是什么？",
+    images: [{ data: png, mimeType: "image/png", name: "dot.png" }],
+  });
+  const imageResult = withImage.at(-1);
+  assert.equal(imageResult.type, "result");
+  const savedTurn = imageResult.result.chat.at(-1);
+  assert.equal(savedTurn.q, "这张图片里是什么？");
+  assert.equal(savedTurn.images?.length, 1);
+  assert.match(savedTurn.images[0].file, /^[a-f0-9-]{36}\.png$/);
+  assert.equal(savedTurn.images[0].name, "dot.png");
+  assert.equal(savedTurn.images[0].mime, "image/png");
+  const sentBodies = JSON.stringify(bodies.at(-1).messages);
+  assert.match(sentBodies, /"type":"image"/);
+  assert.match(sentBodies, /"media_type":"image\/png"/);
+  const imageRoute = "/image/" + record.id + "/" + savedTurn.images[0].file;
+  const noToken = await fetch(origin + imageRoute);
+  assert.equal(noToken.status, 403);
+  const img = await fetch(origin + imageRoute + "?token=" + token);
+  assert.equal(img.status, 200);
+  assert.equal(img.headers.get("content-type"), "image/png");
+  assert.equal(Buffer.from(await img.arrayBuffer()).length, Buffer.from(png, "base64").length);
+  const afterImage = await post("state", { id: record.id });
+  assert.equal(afterImage.record.chat.at(-1).images[0].file, savedTurn.images[0].file);
+  // 仅发图片不写文字也可以；不支持的图片类型返回明确错误。
+  const onlyImage = await askStream({ question: "", images: [{ data: png, mimeType: "image/jpeg", name: "a.jpg" }] });
+  assert.equal(onlyImage.at(-1).type, "result");
+  assert.equal(onlyImage.at(-1).result.chat.at(-1).q, "请查看图片");
+  assert.match(onlyImage.at(-1).result.chat.at(-1).images[0].file, /\.jpg$/);
+  const rejected = await askStream({ images: [{ data: png, mimeType: "image/svg+xml", name: "x.svg" }] });
+  assert.equal(rejected.at(-1).type, "error");
+  assert.match(rejected.at(-1).error, /仅支持/);
+
+  await post("settings", { config: { kind: "anthropic", key: fake, name: "fail", baseUrl } });
+  const errors = await askStream();
+  assert.equal(errors.at(-1).type, "error");
+  assert.match(errors.at(-1).error, /认证失败/);
+  assert.ok(!JSON.stringify(errors).includes(fake));
+});

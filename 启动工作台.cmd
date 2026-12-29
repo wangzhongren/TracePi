@@ -10,7 +10,7 @@ if not exist ".venv\Scripts\python.exe" (
   py -3.12 -m venv .venv
   if errorlevel 1 goto fail
 )
-.venv\Scripts\python.exe -I -c "import pefile,frida,tkinter" >nul 2>&1
+.venv\Scripts\python.exe -I -c "import pefile,frida,capstone,ziglang,tkinter" >nul 2>&1
 if errorlevel 1 (
   .venv\Scripts\python.exe -m pip install --only-binary=:all: -r requirements.txt
   if errorlevel 1 goto fail

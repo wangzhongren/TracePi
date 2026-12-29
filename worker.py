@@ -3,11 +3,18 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import queue
+import re
 import sys
 import threading
 import time
 
 sys.stdout.reconfigure(encoding="utf-8")
+# 主机通过管道发送 UTF-8 JSON（脚本源码可能含中文）；Windows 默认按本地代码页（如 GBK）解码会导致乱码或失败。
+try:
+    sys.stdin.reconfigure(encoding="utf-8")
+except Exception:
+    pass
 
 
 RESOURCE_TYPES = {1: "CURSOR", 2: "BITMAP", 3: "ICON", 4: "MENU", 5: "DIALOG", 6: "STRING", 7: "FONTDIR",
@@ -240,6 +247,699 @@ def inspect(path, sha, size):
                     pefile=pefile.__version__)
 
 
+def read_meta(path):
+    with path.open("rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        sha = hashlib.file_digest(f, "sha256").hexdigest()
+    return sha, size
+
+
+def resolve_companion(path, name):
+    if name is None or (isinstance(name, str) and not name.strip()):
+        return path
+    if not isinstance(name, str):
+        raise ValueError("file 参数必须是样本同目录下的文件名。")
+    name = name.strip()
+    if Path(name).name != name or "/" in name or "\\" in name or name in (".", ".."):
+        raise ValueError("file 只能是样本同目录下的文件名，不能包含路径。")
+    base = path.parent.resolve()
+    try:
+        other = (base / name).resolve(strict=True)
+    except OSError:
+        raise ValueError("样本同目录下不存在文件：" + name)
+    if other.parent != base or not other.is_file() or other.suffix.lower() not in (".exe", ".dll"):
+        raise ValueError("只能分析样本同目录下的 EXE 或 DLL 文件。")
+    return other
+
+
+def open_pe(path):
+    import pefile
+    pe = pefile.PE(str(path), fast_load=True)
+    names = ["IMAGE_DIRECTORY_ENTRY_IMPORT", "IMAGE_DIRECTORY_ENTRY_EXPORT",
+             "IMAGE_DIRECTORY_ENTRY_RESOURCE", "IMAGE_DIRECTORY_ENTRY_EXCEPTION",
+             "IMAGE_DIRECTORY_ENTRY_DEBUG", "IMAGE_DIRECTORY_ENTRY_TLS"]
+    try:
+        pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY[n] for n in names
+                                               if n in pefile.DIRECTORY_ENTRY])
+    except Exception:
+        pass
+    return pe
+
+
+def import_slots(pe):
+    base = int(pe.OPTIONAL_HEADER.ImageBase)
+    slots, libs = {}, []
+    for dll in getattr(pe, "DIRECTORY_ENTRY_IMPORT", None) or []:
+        dll_name = label(dll.dll)
+        entries = []
+        for imp in getattr(dll, "imports", None) or []:
+            name = label(imp.name) if imp.name else "#" + str(imp.ordinal)
+            va = int(imp.address)
+            entries.append(dict(name=name, iat_rva=va - base, iat_va=va))
+            slots[va] = dll_name + "!" + name
+        libs.append(dict(name=dll_name, symbols=entries))
+    return slots, libs
+
+
+def export_list(pe):
+    base = int(pe.OPTIONAL_HEADER.ImageBase)
+    out = []
+    exp = getattr(pe, "DIRECTORY_ENTRY_EXPORT", None)
+    for sym in getattr(exp, "symbols", None) or []:
+        name = label(sym.name) if sym.name else "#" + str(sym.ordinal)
+        forwarder = label(sym.forwarder) if getattr(sym, "forwarder", None) else ""
+        item = dict(name=name, ordinal=int(sym.ordinal))
+        if forwarder:
+            item["forwarder"] = forwarder
+        else:
+            item["rva"] = int(sym.address)
+            item["va"] = base + int(sym.address)
+        out.append(item)
+    return out
+
+
+def parse_int_value(value, text="数值"):
+    if isinstance(value, bool):
+        raise ValueError(text + "格式无效。")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        raw = value.strip().lower()
+        if raw.startswith("sub_"):
+            raw = raw[4:]
+        try:
+            if raw.startswith("0x") or any(c in "abcdef" for c in raw):
+                return int(raw, 16)
+            return int(raw, 10)
+        except ValueError:
+            pass
+    raise ValueError(text + "格式无效，请使用数字 RVA 或 0x 开头的十六进制地址。")
+
+
+def section_for_rva(pe, rva):
+    for s in pe.sections:
+        start = int(s.VirtualAddress)
+        span = max(int(s.Misc_VirtualSize), int(s.SizeOfRawData))
+        if start <= rva < start + span:
+            return s
+    return None
+
+
+def section_bytes_from_rva(pe, rva, length):
+    s = section_for_rva(pe, rva)
+    if s is None:
+        return b""
+    raw = s.get_data() or b""
+    off = rva - int(s.VirtualAddress)
+    if off < 0 or off >= len(raw):
+        return b""
+    return raw[off: off + max(0, length)]
+
+
+def is_executable_rva(pe, rva):
+    s = section_for_rva(pe, rva)
+    return s is not None and bool(s.Characteristics & 0x20000000)
+
+
+def make_disassembler(pe):
+    from capstone import (Cs, CS_ARCH_X86, CS_ARCH_ARM64, CS_MODE_64, CS_MODE_32,
+                          CS_MODE_ARM, CS_OPT_SYNTAX_INTEL)
+    machine = pe.FILE_HEADER.Machine
+    if machine == 0x8664:
+        md = Cs(CS_ARCH_X86, CS_MODE_64)
+        md.syntax = CS_OPT_SYNTAX_INTEL
+    elif machine == 0x14c:
+        md = Cs(CS_ARCH_X86, CS_MODE_32)
+        md.syntax = CS_OPT_SYNTAX_INTEL
+    elif machine == 0xaa64:
+        md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+    else:
+        raise ValueError("当前架构不支持反汇编。")
+    md.detail = True
+    return md
+
+
+def instruction_refs(insn, bits):
+    """返回 (立即数目标, 内存操作数有效地址) 的 VA 列表，仅 x86/x64。"""
+    imms, mems = [], []
+    if bits not in (32, 64):
+        return imms, mems
+    try:
+        from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_REG_RIP
+    except Exception:
+        return imms, mems
+    mask = (1 << 64) - 1 if bits == 64 else (1 << 32) - 1
+    for op in getattr(insn, "operands", None) or []:
+        if op.type == X86_OP_IMM:
+            imms.append(op.imm & mask)
+        elif op.type == X86_OP_MEM:
+            try:
+                if op.mem.base == X86_REG_RIP:
+                    mems.append((insn.address + insn.size + op.mem.disp) & mask)
+                elif op.mem.base == 0 and op.mem.index == 0:
+                    mems.append(op.mem.disp & mask)
+            except Exception:
+                pass
+    return imms, mems
+
+
+def named_addresses(pe, funcs, exports):
+    base = int(pe.OPTIONAL_HEADER.ImageBase)
+    named = {}
+    for f in funcs:
+        named[base + f["rva"]] = f.get("name") or ("sub_" + format(f["rva"], "x"))
+    for e in exports:
+        if e.get("va") is not None:
+            named[e["va"]] = e["name"]
+    return named
+
+
+def annotate_instruction(insn, bits, iat_map, named):
+    notes = []
+    imms, mems = instruction_refs(insn, bits)
+    for va in mems:
+        if va in iat_map:
+            notes.append("导入 " + iat_map[va])
+        elif va in named:
+            notes.append(named[va])
+    for va in imms:
+        if va in named and insn.mnemonic in ("call", "jmp", "jmpq"):
+            notes.append("跳转到 " + named[va])
+    out = []
+    for note in notes:
+        if note not in out:
+            out.append(note)
+    return "; ".join(out)
+
+
+def function_table(pe):
+    base = int(pe.OPTIONAL_HEADER.ImageBase)
+    exports = export_list(pe)
+    names, export_rvas = {}, []
+    for e in exports:
+        if e.get("rva") is not None:
+            names.setdefault(e["rva"], e["name"])
+            export_rvas.append(e["rva"])
+    funcs = {}
+    for entry in getattr(pe, "DIRECTORY_ENTRY_EXCEPTION", None) or []:
+        struct = getattr(entry, "struct", None)
+        begin = int(getattr(struct, "BeginAddress", 0) or 0)
+        end = int(getattr(struct, "EndAddress", 0) or 0)
+        if begin <= 0 or end <= begin:
+            continue
+        cur = funcs.get(begin)
+        if cur is None or (cur.get("end") or 0) < end:
+            funcs[begin] = dict(rva=begin, end=end)
+    source = "exception-directory" if funcs else ""
+    if not funcs:
+        # 非 x64 / 无异常表：线性扫描可执行区段的直接 call 目标，再合并导出与入口。
+        if pe.FILE_HEADER.Machine in (0x8664, 0x14c):
+            try:
+                md = make_disassembler(pe)
+                md.skipdata = True
+                from capstone.x86 import X86_OP_IMM
+                scanned = 0
+                for s in pe.sections:
+                    if not (s.Characteristics & 0x20000000):
+                        continue
+                    data = s.get_data()
+                    for insn in md.disasm(data, base + int(s.VirtualAddress)):
+                        scanned += 1
+                        if scanned > 400000:
+                            break
+                        if (insn.mnemonic == "call" and insn.operands
+                                and insn.operands[0].type == X86_OP_IMM):
+                            target = insn.operands[0].imm - base
+                            if is_executable_rva(pe, target) and target not in funcs:
+                                funcs[target] = dict(rva=target, end=None)
+                    if scanned > 400000:
+                        break
+            except Exception:
+                pass
+        source = "exports+entry+call-scan"
+    entry = int(pe.OPTIONAL_HEADER.AddressOfEntryPoint or 0)
+    for rva in export_rvas + [entry]:
+        if rva > 0 and rva not in funcs:
+            funcs[rva] = dict(rva=rva, end=None)
+    ordered = [funcs[k] for k in sorted(funcs)]
+    for i, f in enumerate(ordered):
+        if f.get("end"):
+            continue
+        if i + 1 < len(ordered):
+            nxt = ordered[i + 1]
+            if (section_for_rva(pe, f["rva"]) is section_for_rva(pe, nxt["rva"])
+                    and nxt["rva"] - f["rva"] <= 0x10000):
+                f["end"] = nxt["rva"]
+    for f in ordered:
+        n = names.get(f["rva"])
+        if n:
+            f["name"] = n
+    return ordered, source
+
+
+def debug_info(pe):
+    info = None
+    for d in getattr(pe, "DIRECTORY_ENTRY_DEBUG", None) or []:
+        entry = getattr(d, "struct", None)
+        if entry is None or getattr(entry, "Type", None) != 2:
+            continue
+        try:
+            size = min(int(entry.SizeOfData), 4096)
+            raw = pe.get_data(int(entry.AddressOfRawData), size)
+        except Exception:
+            continue
+        if raw[:4] == b"RSDS" and len(raw) > 24:
+            info = dict(pdbPath=raw[24:].split(b"\0")[0].decode("utf-8", "replace")[:260],
+                        pdbGuid=raw[4:20].hex(), age=int.from_bytes(raw[20:24], "little"))
+            break
+        if raw[:4] == b"NB10" and len(raw) > 16:
+            info = dict(pdbPath=raw[16:].split(b"\0")[0].decode("utf-8", "replace")[:260],
+                        age=int.from_bytes(raw[8:12], "little"))
+            break
+    return info
+
+
+def tls_callbacks(pe):
+    out = []
+    tls = getattr(pe, "DIRECTORY_ENTRY_TLS", None)
+    if tls is None:
+        return out
+    base = int(pe.OPTIONAL_HEADER.ImageBase)
+    size = 8 if pe.FILE_HEADER.Machine in (0x8664, 0xaa64) else 4
+    try:
+        callbacks_va = int(tls.struct.AddressOfCallBacks)
+        if not callbacks_va:
+            return out
+        rva = callbacks_va - base
+        for i in range(16):
+            raw = pe.get_data(rva + i * size, size)
+            if len(raw) < size:
+                break
+            ptr = int.from_bytes(raw, "little")
+            if ptr == 0:
+                break
+            out.append(dict(rva=ptr - base, va=ptr))
+    except Exception:
+        pass
+    return out
+
+
+def peinfo_command(path, sha, size, opts):
+    target = resolve_companion(path, opts.get("file"))
+    if target == path:
+        tsha, tsize = sha, size
+    else:
+        tsha, tsize = read_meta(target)
+    import datetime
+    import pefile
+    with open_pe(target) as pe:
+        h, opt = pe.FILE_HEADER, pe.OPTIONAL_HEADER
+        base = int(opt.ImageBase)
+        is_dll = bool(h.Characteristics & 0x2000)
+        sections = []
+        for s in pe.sections:
+            flags = "".join(c if s.Characteristics & bit else "-" for c, bit in
+                            zip("RWX", [0x40000000, 0x80000000, 0x20000000]))
+            sections.append(dict(name=label(s.Name), rva=int(s.VirtualAddress),
+                                 size=int(s.SizeOfRawData), virtual=int(s.Misc_VirtualSize),
+                                 entropy=round(s.get_entropy(), 2), flags=flags))
+        _slots, libs = import_slots(pe)
+        imports, budget = [], 600
+        for dll in libs[:64]:
+            symbols = []
+            for item in dll["symbols"]:
+                if len(symbols) >= 60 or budget <= 0:
+                    break
+                symbols.append(dict(name=item["name"], iat_rva=item["iat_rva"], iat_va=item["iat_va"]))
+                budget -= 1
+            imports.append(dict(name=dll["name"], count=len(dll["symbols"]), symbols=symbols))
+        exports_all = export_list(pe)
+        chars = int(opt.DllCharacteristics)
+        protections = [name for bit, name in ((0x40, "ASLR"), (0x20, "HIGH_ENTROPY_VA"),
+                                              (0x100, "DEP/NX"), (0x4000, "CFG"))
+                       if chars & bit]
+        try:
+            ts = (datetime.datetime.fromtimestamp(int(h.TimeDateStamp), datetime.timezone.utc).isoformat()
+                  if h.TimeDateStamp else None)
+        except Exception:
+            ts = None
+        try:
+            dotnet = bool(opt.DATA_DIRECTORY[14].VirtualAddress)
+        except Exception:
+            dotnet = False
+        overlay_start = pe.get_overlay_data_start_offset()
+        overlay = max(0, tsize - overlay_start) if overlay_start else 0
+        pdata_count = len(getattr(pe, "DIRECTORY_ENTRY_EXCEPTION", None) or [])
+        result = dict(
+            file=target.name, sha=tsha, bytes=tsize, kind="dll" if is_dll else "exe",
+            arch=ARCHES.get(h.Machine, hex(h.Machine)),
+            format="PE32+" if opt.Magic == 0x20b else "PE32",
+            subsystem="Windows GUI" if opt.Subsystem == 2 else "Windows Console",
+            imageBase=base, entryRva=int(opt.AddressOfEntryPoint),
+            entryVa=base + int(opt.AddressOfEntryPoint), imageSize=int(opt.SizeOfImage),
+            timestamp=ts, linker=f"{opt.MajorLinkerVersion}.{opt.MinorLinkerVersion}",
+            protections=protections, dotnet=dotnet, pdb=debug_info(pe),
+            tlsCallbacks=tls_callbacks(pe) or None,
+            exceptionFunctions=pdata_count or None,
+            overlay=overlay or None, sections=sections,
+            imports=imports, importTotal=len(libs),
+            importSymbols=sum(len(d["symbols"]) for d in libs),
+            exports=exports_all[:300], exportTotal=len(exports_all),
+            hint="可用 strings 搜索字符串、functions 列出函数、disasm 反汇编指定函数、xrefs 查找引用字符串或导入 API 的代码；file 参数可分析同目录伴随 DLL。",
+        )
+        if len(libs) > 64 or budget <= 0 or any(len(d["symbols"]) > 60 for d in libs[:64]):
+            result["importNote"] = "导入表最多列出 64 个库、每库 60 个符号、共 600 个符号。"
+        if len(exports_all) > 300:
+            result["exportNote"] = "导出表仅列出前 300 个符号。"
+        return result
+
+
+def strings_command(path, sha, size, opts):
+    target = resolve_companion(path, opts.get("file"))
+    encoding = opts.get("encoding") or "all"
+    if encoding not in ("ascii", "utf16", "all"):
+        raise ValueError("encoding 只能是 ascii、utf16 或 all。")
+    query = opts.get("query") if isinstance(opts.get("query"), str) else ""
+    needle = query.strip().casefold()
+    try:
+        min_len = int(opts.get("minLength", 4))
+    except Exception:
+        min_len = 4
+    min_len = max(3, min(64, min_len))
+    try:
+        limit = int(opts.get("limit", 80))
+    except Exception:
+        limit = 80
+    limit = max(1, min(300, limit))
+    with open_pe(target) as pe:
+        base = int(pe.OPTIONAL_HEADER.ImageBase)
+        sections = [(int(s.PointerToRawData), int(s.PointerToRawData) + int(s.SizeOfRawData),
+                     int(s.VirtualAddress)) for s in pe.sections]
+        machine = pe.FILE_HEADER.Machine
+
+    def to_rva(offset):
+        for start, end, va in sections:
+            if start <= offset < end:
+                return va + offset - start
+        return None
+
+    patterns = []
+    if encoding in ("ascii", "all"):
+        patterns.append(("ascii", re.compile(rb"[\x20-\x7e]{%d,}" % min_len)))
+    if encoding in ("utf16", "all"):
+        patterns.append(("utf16le", re.compile(
+            rb"(?:[\x20-\x7e]\x00|[\x00-\xff][\x4e-\x9f]){%d,}" % min_len)))
+    import mmap
+    matched, items = 0, []
+    with target.open("rb") as f:
+        try:
+            mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        except ValueError:
+            mm = None
+        if mm is not None:
+            try:
+                for kind, pattern in patterns:
+                    for m in pattern.finditer(mm):
+                        if kind == "utf16le" and m.start() % 2 != 0:
+                            continue
+                        raw = m.group()
+                        text = raw.decode("ascii") if kind == "ascii" else raw.decode("utf-16le", "replace")
+                        if len(text.strip()) < min_len:
+                            continue
+                        if needle and needle not in text.casefold():
+                            continue
+                        matched += 1
+                        if len(items) < limit:
+                            rva = to_rva(m.start())
+                            item = dict(rva=rva, offset=m.start(), encoding=kind,
+                                        text=text[:320] + ("…" if len(text) > 320 else ""))
+                            if rva is not None:
+                                item["va"] = base + rva
+                            items.append(item)
+            finally:
+                mm.close()
+    result = dict(file=target.name, arch=ARCHES.get(machine, hex(machine)), query=query or None,
+                  encoding=encoding, total=matched, returned=len(items),
+                  truncated=matched > len(items), items=items,
+                  hint="把字符串的 rva 或 va 传给 xrefs 可定位引用它的代码，再用 disasm 查看函数汇编。")
+    return result
+
+
+def functions_command(path, sha, size, opts):
+    target = resolve_companion(path, opts.get("file"))
+    with open_pe(target) as pe:
+        base = int(pe.OPTIONAL_HEADER.ImageBase)
+        arch = ARCHES.get(pe.FILE_HEADER.Machine, hex(pe.FILE_HEADER.Machine))
+        funcs, source = function_table(pe)
+    query = opts.get("query") if isinstance(opts.get("query"), str) else ""
+    needle = query.strip().casefold()
+    matched = []
+    for f in funcs:
+        if needle:
+            name = (f.get("name") or "").casefold()
+            texts = (name, format(f["rva"], "x"), "sub_" + format(f["rva"], "x"),
+                     "0x" + format(f["rva"], "x"))
+            if not any(needle in t for t in texts):
+                continue
+        matched.append(f)
+    try:
+        offset = max(0, int(opts.get("offset", 0)))
+    except Exception:
+        offset = 0
+    try:
+        limit = int(opts.get("limit", 100))
+    except Exception:
+        limit = 100
+    limit = max(1, min(500, limit))
+    page = matched[offset: offset + limit]
+    items = []
+    for f in page:
+        item = dict(rva=f["rva"], va=base + f["rva"])
+        if f.get("end") and f["end"] > f["rva"]:
+            item["size"] = f["end"] - f["rva"]
+        if f.get("name"):
+            item["name"] = f["name"]
+        items.append(item)
+    result = dict(file=target.name, arch=arch, source=source, total=len(funcs),
+                  matched=len(matched), offset=offset, functions=items,
+                  truncated=offset + len(items) < len(matched),
+                  hint="用 disasm 的 rva/symbol 查看函数汇编；用 xrefs 定位引用导入 API 或字符串的代码。")
+    if source != "exception-directory":
+        result["note"] = "未发现 x64 异常表（x86 样本或缺少 .pdata）：函数由导出、入口和直接调用目标推断，可能不完整。"
+    return result
+
+
+def disasm_command(path, sha, size, opts):
+    target = resolve_companion(path, opts.get("file"))
+    with open_pe(target) as pe:
+        base = int(pe.OPTIONAL_HEADER.ImageBase)
+        machine = pe.FILE_HEADER.Machine
+        bits = 64 if machine == 0x8664 else 32 if machine == 0x14c else 0
+        arch = ARCHES.get(machine, hex(machine))
+        md = make_disassembler(pe)
+        funcs, _source = function_table(pe)
+        exports = export_list(pe)
+        iat_map, _libs = import_slots(pe)
+        named = named_addresses(pe, funcs, exports)
+        symbol = opts.get("symbol") if isinstance(opts.get("symbol"), str) else ""
+        rva_value = opts.get("rva")
+        if symbol.strip():
+            want = symbol.strip()
+            match = None
+            for e in exports:
+                if e["name"].casefold() == want.casefold() or ("#" + str(e["ordinal"])) == want:
+                    match = e
+                    break
+            if match is None:
+                raise ValueError("未找到导出符号 " + want + "，可用 functions 或 info 查看函数与导出列表。")
+            if match.get("forwarder"):
+                raise ValueError("符号 " + match["name"] + " 是转发导出：" + match["forwarder"])
+            start_rva = match["rva"]
+            start_va = match["va"]
+        elif rva_value is not None:
+            n = parse_int_value(rva_value, "rva")
+            size_of_image = int(pe.OPTIONAL_HEADER.SizeOfImage)
+            start_va = n if base <= n < base + size_of_image else base + n
+            start_rva = start_va - base
+        else:
+            start_rva = int(pe.OPTIONAL_HEADER.AddressOfEntryPoint or 0)
+            start_va = base + start_rva
+        if not is_executable_rva(pe, start_rva):
+            raise ValueError("RVA 0x%x 不在可执行区段内，无法反汇编。" % start_rva)
+        containing = None
+        for f in funcs:
+            end = f.get("end")
+            if f["rva"] == start_rva or (end is not None and f["rva"] <= start_rva < end):
+                containing = f
+                break
+        want_function = bool(opts.get("function"))
+        try:
+            count = int(opts.get("count", 80))
+        except Exception:
+            count = 80
+        count = max(1, min(400, count))
+        stop_rva = None
+        stop_on_ret = False
+        func_info = None
+        if want_function:
+            if containing is not None:
+                func_info = dict(rva=containing["rva"], va=base + containing["rva"])
+                if containing.get("name"):
+                    func_info["name"] = containing["name"]
+                if containing.get("end"):
+                    stop_rva = containing["end"]
+                    func_info["end_rva"] = stop_rva
+                else:
+                    stop_on_ret = True
+            else:
+                func_info = dict(rva=start_rva, va=start_va)
+                stop_on_ret = True
+        max_len = count * 15 + 16
+        if stop_rva is not None:
+            max_len = min(max_len, max(16, stop_rva - start_rva))
+        code = section_bytes_from_rva(pe, start_rva, max_len)
+        if not code:
+            raise ValueError("该地址没有可读取的代码字节。")
+        lines, truncated = [], False
+        for insn in md.disasm(code, start_va):
+            rva = insn.address - base
+            if stop_rva is not None and rva >= stop_rva:
+                break
+            if len(lines) >= count:
+                truncated = True
+                break
+            text = (insn.mnemonic + (" " + insn.op_str if insn.op_str else "")).strip()
+            item = dict(rva=rva, va=insn.address, bytes=bytes(insn.bytes).hex(), asm=text)
+            comment = annotate_instruction(insn, bits, iat_map, named)
+            if comment:
+                item["comment"] = comment
+            if stop_on_ret and insn.mnemonic == "int3" and lines:
+                break
+            lines.append(item)
+            if stop_on_ret and insn.mnemonic.startswith("ret"):
+                break
+        if not lines:
+            raise ValueError("无法在该地址解码指令，请确认 RVA 是代码起始或指令边界。")
+        result = dict(file=target.name, arch=arch, start=dict(rva=start_rva, va=start_va),
+                      count=len(lines), instructions=lines, truncated=truncated,
+                      hint="可用 xrefs 反查引用该函数或其中地址的调用方；注释里的「导入」表示 IAT 调用。")
+        if func_info is not None:
+            result["function"] = func_info
+        if stop_on_ret:
+            result["note"] = "该函数没有异常表边界，遇到 ret 或填充字节即停止。"
+        return result
+
+
+def resolve_xref_targets(value, base, image_size, libs, exports):
+    if value is None or value == "":
+        raise ValueError("xrefs 需要 target：导入符号（如 KERNEL32.dll!Sleep）、导出函数名或地址/RVA。")
+    if isinstance(value, str):
+        text = value.strip()
+        if "!" in text:
+            dll_part, sym = text.split("!", 1)
+            dll_want = dll_part.strip().casefold()
+            matches = []
+            for dll in libs:
+                dname = dll["name"].casefold()
+                if dname == dll_want or dname.removesuffix(".dll") == dll_want.removesuffix(".dll"):
+                    for item in dll["symbols"]:
+                        if item["name"].casefold() == sym.strip().casefold():
+                            matches.append(item["iat_va"])
+            if not matches:
+                raise ValueError("导入表中未找到 " + text + "。")
+            return sorted(set(matches)), "导入 " + text
+        matches = [item["iat_va"] for dll in libs for item in dll["symbols"]
+                   if item["name"].casefold() == text.casefold()]
+        if matches:
+            return sorted(set(matches)), "导入 " + text
+        ex = [e for e in exports if e.get("va") is not None and e["name"].casefold() == text.casefold()]
+        if ex:
+            return [ex[0]["va"]], "导出 " + ex[0]["name"]
+        n = parse_int_value(text, "target")
+    else:
+        n = parse_int_value(value, "target")
+    va = n if base <= n < base + image_size else base + n
+    return [va], "地址 0x%x" % va
+
+
+def xrefs_command(path, sha, size, opts):
+    target = resolve_companion(path, opts.get("file"))
+    with open_pe(target) as pe:
+        machine = pe.FILE_HEADER.Machine
+        if machine not in (0x8664, 0x14c):
+            raise ValueError("交叉引用扫描目前仅支持 x86 / x64 样本。")
+        base = int(pe.OPTIONAL_HEADER.ImageBase)
+        bits = 64 if machine == 0x8664 else 32
+        md = make_disassembler(pe)
+        _slots, libs = import_slots(pe)
+        exports = export_list(pe)
+        targets, target_label = resolve_xref_targets(
+            opts.get("target"), base, int(pe.OPTIONAL_HEADER.SizeOfImage), libs, exports)
+        target_set = set(targets)
+        funcs, source = function_table(pe)
+        try:
+            limit = int(opts.get("limit", 50))
+        except Exception:
+            limit = 50
+        limit = max(1, min(200, limit))
+        regions = []
+        for i, f in enumerate(funcs):
+            start = f["rva"]
+            end = f.get("end")
+            if not end:
+                nxt = funcs[i + 1]["rva"] if i + 1 < len(funcs) else start + 0x400
+                end = min(nxt, start + 0x10000)
+            end = min(end, start + 0x10000)
+            if end > start:
+                regions.append((start, end, f))
+        hits, seen, scanned = [], set(), 0
+        truncated = False
+        max_insns = 2000000
+        for start, end, f in regions:
+            s = section_for_rva(pe, start)
+            if s is None or not (s.Characteristics & 0x20000000):
+                continue
+            code = section_bytes_from_rva(pe, start, end - start)
+            if not code:
+                continue
+            for insn in md.disasm(code, base + start):
+                scanned += 1
+                if scanned > max_insns:
+                    truncated = True
+                    break
+                imms, mems = instruction_refs(insn, bits)
+                if not target_set.intersection(imms) and not target_set.intersection(mems):
+                    continue
+                rva = insn.address - base
+                key = rva
+                if key in seen:
+                    continue
+                seen.add(key)
+                text = (insn.mnemonic + (" " + insn.op_str if insn.op_str else "")).strip()
+                hit = dict(from_rva=rva, from_va=insn.address, asm=text,
+                           function=dict(rva=f["rva"], va=base + f["rva"]))
+                if f.get("name"):
+                    hit["function"]["name"] = f["name"]
+                hits.append(hit)
+                if len(hits) >= limit:
+                    truncated = True
+                    break
+            if truncated:
+                break
+        result = dict(file=target.name, arch=ARCHES.get(machine, hex(machine)),
+                      target=dict(vas=targets, label=target_label),
+                      scanned_instructions=scanned, matched=len(hits),
+                      references=hits, truncated=truncated,
+                      hint="用 disasm 指定命中处的 rva（或 function.rva）查看函数汇编上下文。")
+        if not hits:
+            result["note"] = "未在扫描的函数代码中找到对该地址的直接引用（可能是间接引用、运行时计算，或仅作为数据使用）。"
+        elif truncated:
+            result["note"] = "达到返回条数或扫描指令上限，可能还有更多引用。"
+        return result
+
+
 # Built-in snapshot script. AI-written probe scripts may be injected by the host on request.
 SNAPSHOT = """
 rpc.exports = {
@@ -271,16 +971,11 @@ def observe(path, sha, expected, attach_pid=None, base_count=1):
     if attach_pid is None:
         pid = device.spawn(str(path), argv=[str(path)], cwd=str(path.parent), envp=env, stdio="pipe")
 
-    MAX_SCRIPTS = 4
-    MAX_EVENTS = 400
-    MAX_EVENT_CHARS = 4000
     scripts = {}
     events = []
     events_lock = threading.Lock()
-    dropped_events = 0
 
     def push_event(script_id, kind, payload):
-        nonlocal dropped_events
         if isinstance(payload, str):
             text = payload
         else:
@@ -288,11 +983,7 @@ def observe(path, sha, expected, attach_pid=None, base_count=1):
                 text = json.dumps(payload, ensure_ascii=False, default=str)
             except Exception:
                 text = str(payload)
-        text = text[:MAX_EVENT_CHARS]
         with events_lock:
-            if len(events) >= MAX_EVENTS:
-                events.pop(0)
-                dropped_events += 1
             events.append(dict(script=script_id, type=kind,
                                at=round((time.monotonic() - start) * 1000), data=text))
 
@@ -306,28 +997,28 @@ def observe(path, sha, expected, attach_pid=None, base_count=1):
                         import base64
                         raw = bytes(data)
                         info = dict(payload) if isinstance(payload, dict) else {"payload": payload}
-                        if len(raw) <= 8192:
-                            info["binary_base64"] = base64.b64encode(raw).decode("ascii")
-                        else:
-                            info["binary_bytes"] = len(raw)
+                        info["binary_base64"] = base64.b64encode(raw).decode("ascii")
+                        info["binary_bytes"] = len(raw)
                         payload = info
                     except Exception:
                         pass
                 push_event(script_id, "send", payload)
             elif kind == "error":
                 push_event(script_id, "error", dict(
-                    description=str(message.get("description", "脚本错误"))[:1000],
-                    stack=str(message.get("stack", ""))[:2000]))
+                    description=str(message.get("description", "脚本错误")),
+                    stack=str(message.get("stack", ""))))
         return on_message
 
     def drain_events():
-        nonlocal dropped_events
         with events_lock:
             out = list(events)
             events.clear()
-            dropped = dropped_events
-            dropped_events = 0
-        return out, dropped
+        return out
+
+    def emit_events():
+        pending = drain_events()
+        if pending:
+            print(json.dumps({"events": pending}, ensure_ascii=False), flush=True)
 
     def run_script_command(command):
         cmd = command.get("cmd")
@@ -338,8 +1029,6 @@ def observe(path, sha, expected, attach_pid=None, base_count=1):
                 return dict(cmd="inject", id=sid, ok=False, error="脚本为空。")
             if sid in scripts and scripts[sid]["active"]:
                 return dict(cmd="inject", id=sid, ok=False, error="脚本编号已存在。")
-            if sum(1 for v in scripts.values() if v["active"]) >= MAX_SCRIPTS:
-                return dict(cmd="inject", id=sid, ok=False, error="同时最多运行 4 个注入脚本。")
             if len(source) > 20000:
                 return dict(cmd="inject", id=sid, ok=False, error="脚本超过 20000 个字符。")
             script = None
@@ -368,6 +1057,19 @@ def observe(path, sha, expected, attach_pid=None, base_count=1):
                             error=(type(err).__name__ + " · " + str(err))[:400])
             entry["active"] = False
             return dict(cmd="unload", id=sid, ok=True)
+        if cmd == "trigger":
+            action = command.get("action")
+            if not sid or not isinstance(action, str) or not action.strip():
+                return dict(cmd="trigger", id=sid, ok=False, error="缺少按钮动作。")
+            entry = scripts.get(sid)
+            if not entry or not entry["active"]:
+                return dict(cmd="trigger", id=sid, ok=False, error="脚本未在运行。")
+            try:
+                entry["script"].post({"type": "action", "action": action})
+            except Exception as err:
+                return dict(cmd="trigger", id=sid, ok=False,
+                            error=(type(err).__name__ + " · " + str(err))[:400])
+            return dict(cmd="trigger", id=sid, ok=True)
         return None
 
     # Hold a Windows handle so timeout cleanup can never target a recycled PID.
@@ -429,7 +1131,34 @@ def observe(path, sha, expected, attach_pid=None, base_count=1):
             last = None
             count = base_count
             command = "sample"
+            # 单独线程读取命令，主循环在等待命令期间也能持续把脚本事件实时推送出去。
+            incoming = queue.Queue()
+
+            def read_commands():
+                try:
+                    for raw in sys.stdin:
+                        incoming.put(raw.strip())
+                except Exception:
+                    pass
+                finally:
+                    incoming.put(None)
+
+            threading.Thread(target=read_commands, daemon=True).start()
             while True:
+                if command is None:
+                    # 空闲：立即推送积压事件，然后短暂等待下一条命令。
+                    emit_events()
+                    try:
+                        raw = incoming.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                    if raw is None:
+                        return None
+                    command = parse_command(raw)
+                    if command is None:
+                        # Lost the workbench. Detach without closing a running application.
+                        return None
+                    continue
                 alive = _winapi.WaitForSingleObject(process, 0) == _winapi.WAIT_TIMEOUT
                 inject_result = None
                 if isinstance(command, dict):
@@ -452,14 +1181,11 @@ def observe(path, sha, expected, attach_pid=None, base_count=1):
                 if command in ("stop", "stop-close") and alive:
                     terminate = command == "stop-close"
                     status = "terminated" if terminate else "detached"
+                # 命令产生的脚本事件先于结果回传，保证主机按顺序看到事件。
+                emit_events()
                 result = dict(sha=sha, pid=pid, frida=frida.__version__, mode="spawn",
                               interactive=True, status=status, samples=count,
                               first=first, last=last, elapsed=round((time.monotonic() - start) * 1000))
-                pending, dropped = drain_events()
-                if pending or dropped:
-                    result["events"] = pending
-                    if dropped:
-                        result["eventsDropped"] = dropped
                 if inject_result is not None:
                     result["inject"] = inject_result
                 if status != "running":
@@ -467,13 +1193,7 @@ def observe(path, sha, expected, attach_pid=None, base_count=1):
                         entry["active"] = False
                     return result
                 print(json.dumps({"result": result}, ensure_ascii=False), flush=True)
-                raw = sys.stdin.readline()
-                if not raw:
-                    return None
-                command = parse_command(raw.strip())
-                if command is None:
-                    # Lost the workbench. Detach without closing a running application.
-                    return None
+                command = None
         finally:
             if not session.is_detached:
                 session.detach()
@@ -498,7 +1218,7 @@ def parse_command(line):
             obj = json.loads(line)
         except Exception:
             return None
-        if isinstance(obj, dict) and obj.get("cmd") in ("inject", "unload"):
+        if isinstance(obj, dict) and obj.get("cmd") in ("inject", "unload", "trigger"):
             return obj
     return None
 
@@ -509,6 +1229,15 @@ def main():
     path, sha, size = read_target(sys.argv[2])
     if command == "static":
         return inspect(path, sha, size)
+    if command in ("peinfo", "strings", "functions", "disasm", "xrefs"):
+        try:
+            opts = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else {}
+        except Exception:
+            raise ValueError("静态分析参数格式无效。")
+        if not isinstance(opts, dict):
+            raise ValueError("静态分析参数格式无效。")
+        return {"peinfo": peinfo_command, "strings": strings_command, "functions": functions_command,
+                "disasm": disasm_command, "xrefs": xrefs_command}[command](path, sha, size, opts)
     if command == "watch":
         return observe(path, sha, sys.argv[3])
     if command == "attach":

@@ -79,9 +79,26 @@ function attachProbeObserver(flow) {
               events: [],
             });
           latest = command.id;
+          const events = [
+            { script: command.id, type: "send", at: 12, data: JSON.stringify({ probe: "ready", purpose: command.purpose }) },
+          ];
+          if (command.source.includes("LARGE_PAYLOAD"))
+            events.push({ script: command.id, type: "send", at: 13, data: "L".repeat(6000) });
+          return next({ inject: { cmd: "inject", id: command.id, ok: true }, events });
+        }
+        if (command.cmd === "trigger") {
+          if (command.action === "broken")
+            return next({ inject: { cmd: "trigger", id: command.id, ok: false, error: "脚本未在运行。" }, events: [] });
           return next({
-            inject: { cmd: "inject", id: command.id, ok: true },
-            events: [{ script: command.id, type: "send", at: 12, data: JSON.stringify({ probe: "ready", purpose: command.purpose }) }],
+            inject: { cmd: "trigger", id: command.id, ok: true },
+            events: [
+              {
+                script: command.id,
+                type: "send",
+                at: 20,
+                data: JSON.stringify({ tracePi: "panel", action: command.action, ok: true, result: "ok" }),
+              },
+            ],
           });
         }
         if (command.cmd === "unload")
@@ -127,7 +144,7 @@ test("Frida injection lifecycle: chat hint, events, limits, evidence and report"
   await assert.rejects(flow.injectScript(id, { source: "x".repeat(20001) }), /超过 20000/);
 
   // 语法错误：返回失败原因，不算活动脚本，观测继续
-  const bad = await flow.injectScript(id, { source: "BAD_SYNTAX", purpose: "错误脚本", waitMs: 0 });
+  const bad = await flow.injectScript(id, { source: "BAD_SYNTAX", purpose: "错误脚本" });
   assert.equal(bad.ok, false);
   assert.match(bad.error, /SyntaxError/);
   assert.equal(flow.current.phase, "observing");
@@ -135,7 +152,7 @@ test("Frida injection lifecycle: chat hint, events, limits, evidence and report"
   assert.equal(evidence(flow.current).injection.scripts.filter((s) => s.active).length, 0);
 
   // 成功注入：加载期间回传的 send() 立即可见，随后采样继续累积事件
-  const first = await flow.injectScript(id, { source: "send({ probe: 'ready' });", purpose: "捕获求和", waitMs: 0 });
+  const first = await flow.injectScript(id, { source: "send({ probe: 'ready' });", purpose: "捕获求和" });
   assert.equal(first.ok, true, first.error);
   assert.equal(first.id, "p2");
   assert.ok(first.events.some((e) => e.data.includes('"ready"')));
@@ -148,19 +165,18 @@ test("Frida injection lifecycle: chat hint, events, limits, evidence and report"
   assert.ok(collected.scripts.find((s) => s.id === first.id).events >= 2);
   assert.ok(evidence(flow.current).injection.events.some((e) => e.data.includes("Sum")));
 
-  // 最多 4 个活动脚本；卸载后可以再注入
-  for (let i = 3; i <= 5; i++) {
-    const r = await flow.injectScript(id, { source: `send({ probe: "p${i}" });`, purpose: "脚本 " + i, waitMs: 0 });
+  // 不限制同时运行的脚本槽位：超过 4 个仍可继续注入，卸载也不受影响
+  for (let i = 3; i <= 6; i++) {
+    const r = await flow.injectScript(id, { source: `send({ probe: "p${i}" });`, purpose: "脚本 " + i });
     assert.equal(r.ok, true, r.error);
     assert.equal(r.id, "p" + i);
   }
-  await assert.rejects(flow.injectScript(id, { source: "send(1);" }), /最多运行 4 个注入脚本/);
   const unloaded = await flow.unloadScript(id, first.id);
   assert.equal(unloaded.ok, true);
   assert.equal(unloaded.scripts.find((s) => s.id === first.id).active, false);
-  const fifth = await flow.injectScript(id, { source: "send({ probe: 'p6' });", purpose: "第五个", waitMs: 0 });
-  assert.equal(fifth.ok, true, fifth.error);
-  assert.equal(fifth.id, "p6");
+  const seventh = await flow.injectScript(id, { source: "send({ probe: 'p7' });", purpose: "第七个" });
+  assert.equal(seventh.ok, true, seventh.error);
+  assert.equal(seventh.id, "p7");
   await assert.rejects(flow.unloadScript(id, "p99"), /没有找到注入脚本/);
 
   // 注入能力随 Frida 观测自动开放：无需开关，证据中仍为 available
@@ -180,6 +196,82 @@ test("Frida injection lifecycle: chat hint, events, limits, evidence and report"
   assert.match(done.report, /注入/);
 });
 
+test("injection responses have no event cap and panels register, persist and trigger", async () => {
+  const dir = join(temp, "panel");
+  const flow = new Workflow(dir);
+  const id = randomUUID();
+  flow.current = makeCase(id, makeSample());
+  attachProbeObserver(flow);
+
+  // 注入返回不截断事件内容
+  const injected = await flow.injectScript(id, { source: "/* LARGE_PAYLOAD */", purpose: "大负载" });
+  assert.equal(injected.ok, true, injected.error);
+  assert.equal(injected.id, "p1");
+  assert.ok(injected.events.some((e) => e.data.length === 6000), "注入返回不应截断事件内容");
+  assert.equal(injected.eventsTruncated, undefined);
+
+  // 超过 40 条事件也全部返回，不丢最早的事件
+  for (let i = 0; i < 45; i++) await flow.refresh(id);
+  const many = await flow.readInjections(id, injected.id);
+  assert.ok(many.events.length > 40, "超过 40 条事件也应全部返回：" + many.events.length);
+  assert.ok(many.events.some((e) => e.data.includes('"ready"')), "最早的事件不应被丢弃");
+  assert.equal(many.eventsTruncated, undefined);
+  const ev = evidence(flow.current).injection.events;
+  assert.ok(ev.length > 40, "证据同样不截断条数");
+  assert.ok(ev.some((e) => e.data.length === 6000), "证据保留完整内容");
+
+  // 注册控制面板的参数校验
+  await assert.rejects(flow.registerPanel(id, { scriptId: "p1", title: "  " }), /标题不能为空/);
+  await assert.rejects(flow.registerPanel(id, { scriptId: "p9", title: "面板" }), /正在运行的注入脚本/);
+  await assert.rejects(
+    flow.registerPanel(id, { scriptId: "p1", title: "面板", buttons: [{ id: "1bad", label: "x" }] }),
+    /按钮 id/,
+  );
+  await assert.rejects(
+    flow.registerPanel(id, { scriptId: "p1", title: "面板", buttons: [{ id: "a", label: "A" }, { id: "a", label: "B" }] }),
+    /重复/,
+  );
+  const registered = await flow.registerPanel(id, {
+    scriptId: "p1",
+    title: "求和面板",
+    description: "触发与日志测试",
+    buttons: [{ id: "status", label: "查看状态" }],
+  });
+  assert.equal(registered.ok, true);
+  assert.equal(registered.panel.title, "求和面板");
+  assert.equal(registered.scripts.find((s) => s.id === "p1").panel.buttons[0].id, "status");
+  const saved = JSON.parse(readFileSync(join(dir, id, "case.json"), "utf8"));
+  assert.equal(saved.injections.scripts.find((s) => s.id === "p1").panel.title, "求和面板");
+  assert.match(evidence(flow.current).injection.note, /register/);
+  assert.deepEqual(evidence(flow.current).injection.scripts[0].panel.buttons, ["status"]);
+
+  // 触发按钮：动作消息下发，结果作为事件回传；观测回复可直接携带事件
+  const before = flow.current.injections.events.length;
+  const triggered = await flow.triggerScript(id, "p1", "status");
+  assert.equal(triggered.ok, true);
+  assert.equal(triggered.action, "status");
+  const events = flow.current.injections.events;
+  assert.equal(events.length, before + 1);
+  assert.match(events.at(-1).data, /"action":"status"/);
+  await assert.rejects(flow.triggerScript(id, "p1", "nope"), /面板按钮不存在/);
+
+  // 底层命令失败时把错误带回给调用方
+  const second = await flow.registerPanel(id, {
+    scriptId: "p1",
+    title: "求和面板",
+    buttons: [{ id: "broken", label: "失败动作" }],
+  });
+  assert.equal(second.ok, true);
+  await assert.rejects(flow.triggerScript(id, "p1", "broken"), /脚本未在运行/);
+
+  // 脚本卸载后按钮不可触发，也不能再注册
+  await flow.unloadScript(id, "p1");
+  await assert.rejects(flow.triggerScript(id, "p1", "status"), /脚本未在运行/);
+  await assert.rejects(flow.registerPanel(id, { scriptId: "p1", title: "面板" }), /正在运行的注入脚本/);
+  const done = await flow.finish(id, true);
+  assert.match(done.report, /"action":"status"/);
+});
+
 test(
   "real Frida session accepts AI-written probe scripts and returns send() events",
   { skip: !existsSync(demo) },
@@ -197,17 +289,60 @@ test(
       assert.match(localReply(started, "来动态获取数据"), /注入已自动开启/);
       const script = `send({ probe: "ready", main: Process.mainModule.name, modules: Process.enumerateModules().length });
 setInterval(function () { send({ probe: "tick" }); }, 80);`;
-      const injected = await flow.injectScript(c.id, { source: script, purpose: "自检回传", waitMs: 400 });
+      // 注入立即返回；事件通过流式通道持续到达，不需要等待参数
+      const injected = await flow.injectScript(c.id, { source: script, purpose: "自检回传" });
       assert.equal(injected.ok, true, injected.error);
       assert.ok(injected.events.some((e) => e.data.includes('"ready"')), JSON.stringify(injected.events));
-      assert.ok(injected.events.some((e) => e.data.includes('"tick"')), JSON.stringify(injected.events));
+      // 不调用 refresh/readInjections：稍等后事件应已通过流式通道写入当前任务
+      await sleep(420);
+      const streamed = flow.current.injections.events.filter((e) => e.script === injected.id);
+      assert.ok(streamed.some((e) => e.data.includes('"tick"')), "事件应流式到达任务记录，无需等待或轮询");
 
       const got = await flow.readInjections(c.id, injected.id);
       assert.equal(got.available, true);
       assert.ok(got.events.every((e) => e.script === injected.id));
       assert.ok(got.events.some((e) => e.data.includes('"tick"')));
 
-      const bad = await flow.injectScript(c.id, { source: "this is not valid {{{", purpose: "错误脚本", waitMs: 0 });
+      // 返回不设条数与长度上限：421 条事件（含 6000 字符数据）全部保留
+      const bulk = `send("L".repeat(6000)); for (let i = 0; i < 420; i++) send("bulk-" + i);`;
+      const big = await flow.injectScript(c.id, { source: bulk, purpose: "无上限测试" });
+      assert.equal(big.ok, true, big.error);
+      assert.ok(big.events.length >= 421, "应返回全部事件：" + big.events.length);
+      assert.ok(big.events.some((e) => e.data.length === 6000), "6000 字符事件不应被截断");
+      assert.ok(big.events.some((e) => e.data === "bulk-0"), "最早的事件不应被丢弃");
+      const bigRead = await flow.readInjections(c.id, big.id);
+      assert.equal(bigRead.events.length, big.events.length);
+      assert.ok(evidence(flow.current).injection.events.some((e) => e.data.length === 6000));
+      assert.ok(evidence(flow.current).injection.events.length >= 421);
+
+      // 控制面板：直接注入仓库模板，注册后触发按钮，处理函数结果作为日志流式回传
+      const template = readFileSync(join(root, "templates", "frida-panel.js"), "utf8");
+      const panelScript = await flow.injectScript(c.id, { source: template, purpose: "面板模板" });
+      assert.equal(panelScript.ok, true, panelScript.error);
+      const panelId = panelScript.id;
+      const registered = await flow.registerPanel(c.id, {
+        scriptId: panelId,
+        title: "演示面板",
+        description: "模板自检",
+        buttons: [{ id: "status", label: "读取状态" }],
+      });
+      assert.equal(registered.ok, true);
+      assert.equal(registered.panel.title, "演示面板");
+      const fired = await flow.triggerScript(c.id, panelId, "status");
+      assert.equal(fired.ok, true);
+      let panelLog;
+      for (let i = 0; i < 60 && !panelLog; i++) {
+        await sleep(50);
+        panelLog = flow.current.injections.events.find(
+          (e) => e.script === panelId && e.data.includes('"tracePi": "panel"') && e.data.includes('"result"'),
+        );
+      }
+      assert.ok(panelLog, "按钮触发结果应作为日志事件流式回传");
+      assert.match(panelLog.data, /"action": "status"/);
+      assert.match(panelLog.data, /"modules":/);
+      await assert.rejects(flow.triggerScript(c.id, panelId, "missing"), /面板按钮不存在/);
+
+      const bad = await flow.injectScript(c.id, { source: "this is not valid {{{", purpose: "错误脚本" });
       assert.equal(bad.ok, false);
       assert.match(bad.error, /Syntax|Error/i);
       assert.equal(flow.current.phase, "observing");
@@ -222,7 +357,7 @@ setInterval(function () { send({ probe: "tick" }); }, 80);`;
       assert.equal(after, before, "卸载后不应再收到该脚本的事件");
 
       // 仍在运行的脚本在手动停止时随会话结束
-      const extra = await flow.injectScript(c.id, { source: "send({ probe: 'extra' });", purpose: "停止时卸载", waitMs: 0 });
+      const extra = await flow.injectScript(c.id, { source: "send({ probe: 'extra' });", purpose: "停止时卸载" });
       assert.equal(extra.ok, true, extra.error);
       const done = await flow.finish(c.id, true);
       assert.equal(done.phase, "complete");
@@ -243,7 +378,7 @@ setInterval(function () { send({ probe: "tick" }); }, 80);`;
       assert.equal(again.dynamic.first.main, c.sample.name);
       assert.ok(again.injections?.scripts?.length, "之前的注入脚本记录保留");
       assert.equal(evidence(again).injection.available, true);
-      const second = await flow.injectScript(c.id, { source: "send({ probe: 'second-round' });", purpose: "第二轮注入", waitMs: 100 });
+      const second = await flow.injectScript(c.id, { source: "send({ probe: 'second-round' });", purpose: "第二轮注入" });
       assert.equal(second.ok, true, second.error);
       assert.ok(Number(second.id.slice(1)) > Number(extra.id.slice(1)), "脚本编号继续递增");
       const doneAgain = await flow.finish(c.id, true);
@@ -322,7 +457,6 @@ test(
                     action: "inject",
                     purpose: "离线探测",
                     script: "send({ probe: 'offline-probe', main: Process.mainModule.name });",
-                    waitMs: 0,
                   },
                 },
               ]
@@ -382,10 +516,93 @@ test("HTTP state and poll expose automatic injection once Frida is observing", a
   assert.equal(polled.injectionEnabled, undefined);
   // 独立的注入开关接口已移除：Frida 开关打开即自动开放注入
   await assert.rejects(send("injection", { id, enabled: true }), /未知操作/);
-  const injected = await flow.injectScript(id, { source: "send({ probe: 'api' });", purpose: "接口测试", waitMs: 0 });
+  const injected = await flow.injectScript(id, { source: "send({ probe: 'api' });", purpose: "接口测试" });
   assert.equal(injected.ok, true, injected.error);
   const after = await send("poll", { id });
   assert.ok(after.injections.scripts.some((s) => s.id === injected.id));
+});
+
+test("SSE streams live injection events and panel-trigger calls the script action", async (t) => {
+  const dir = join(temp, "api-stream");
+  const instance = await start({ dir, sampleInterval: 0 });
+  const { origin, pi, server, flow } = instance;
+  t.after(() => {
+    server.close();
+    pi.session.dispose();
+  });
+  const html = await (await fetch(origin)).text();
+  const token = html.match(/name="local" content="([^"]+)"/)[1];
+  const headers = { "Content-Type": "application/json", Origin: origin, "X-TracePi": token };
+  const send = async (op, fields = {}) => {
+    const r = await fetch(origin + "/api", { method: "POST", headers, body: JSON.stringify({ op, ...fields }) });
+    const result = await r.json();
+    assert.ok(r.ok, result.error);
+    return result;
+  };
+  const id = randomUUID();
+  flow.current = makeCase(id, makeSample());
+  attachProbeObserver(flow);
+  const injected = await flow.injectScript(id, { source: "send({ probe: 'panel' });", purpose: "面板" });
+  assert.equal(injected.ok, true, injected.error);
+  await flow.registerPanel(id, {
+    scriptId: injected.id,
+    title: "接口面板",
+    buttons: [{ id: "status", label: "状态" }],
+  });
+
+  // 无令牌 / 错误令牌不能订阅
+  const denied = await fetch(origin + "/events?case=" + id + "&token=bad");
+  assert.equal(denied.status, 403);
+
+  const controller = new AbortController();
+  const response = await fetch(origin + "/events?case=" + id + "&token=" + encodeURIComponent(token), {
+    signal: controller.signal,
+  });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type"), /text\/event-stream/);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const nextFrame = async (predicate) => {
+    for (;;) {
+      const match = buffer.match(/data: (\{.*\})\n\n/);
+      if (match) {
+        buffer = buffer.slice(match.index + match[0].length);
+        const payload = JSON.parse(match[1]);
+        if (predicate(payload)) return payload;
+        continue;
+      }
+      const chunk = await reader.read();
+      if (chunk.done) throw Error("SSE 流提前结束");
+      buffer += decoder.decode(chunk.value, { stream: true });
+    }
+  };
+  const guard = setTimeout(() => controller.abort(), 5000);
+  try {
+    // 连接后立即收到当前任务的实时快照（含已注册面板）
+    const initial = await nextFrame((p) => p.id === id && p.phase === "observing");
+    assert.equal(initial.injections.scripts.find((s) => s.id === injected.id).panel.title, "接口面板");
+
+    // 点击面板按钮：HTTP 调用立即返回，事件通过 SSE 推送
+    const triggered = await send("panel-trigger", { id, script: injected.id, action: "status" });
+    assert.equal(triggered.ok, true);
+    assert.equal(triggered.action, "status");
+    const live = await nextFrame(
+      (p) => Array.isArray(p.injections?.events) && p.injections.events.some((e) => e.data.includes('"action":"status"')),
+    );
+    assert.equal(live.phase, "observing");
+    const rejected = await fetch(origin + "/api", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ op: "panel-trigger", id, script: injected.id, action: "missing" }),
+    });
+    assert.equal(rejected.ok, false);
+    assert.match((await rejected.json()).error, /面板按钮不存在/);
+  } finally {
+    clearTimeout(guard);
+    controller.abort();
+    reader.cancel().catch(() => {});
+  }
 });
 
 test("thinking level API stores the preference and passes it to the provider", async (t) => {

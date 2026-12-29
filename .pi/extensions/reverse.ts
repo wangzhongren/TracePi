@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync, renameSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, renameSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -45,6 +45,8 @@ import {
   type TestCandidate,
 } from "../../testing.ts";
 import { buildDll, runRunner, sameEngineResults, mergeDllResults, dllCandidates, findCompiler } from "../../dllgen.ts";
+import { buildPackagingPrompt, extractHooksSource } from "../../packaging.mjs";
+import { compilePackage, PACKAGE_TARGETS } from "../../packager.mjs";
 
 export const root = fileURLToPath(new URL("../../", import.meta.url));
 export const demo = join(root, "demo", "TraceSample.exe");
@@ -66,7 +68,11 @@ export function worker(action: string, ...args: string[]): Promise<any> {
         proc.kill();
         finish(new Error("操作超时，请重试。"));
       },
-      action === "pick" ? 300000 : action === "static" ? 180000 : 30000,
+      action === "pick"
+        ? 300000
+        : ["static", "peinfo", "strings", "functions", "disasm", "xrefs"].includes(action)
+          ? 180000
+          : 30000,
     );
     function finish(error?: Error) {
       if (done) return;
@@ -156,6 +162,8 @@ type Observation = {
   first: Shot;
   last: Shot | null;
 };
+export type ScriptButton = { id: string; label: string };
+export type ScriptPanel = { title: string; description?: string; buttons: ScriptButton[]; registeredAt: string };
 export type InjectedScript = {
   id: string;
   purpose: string;
@@ -165,6 +173,7 @@ export type InjectedScript = {
   removedAt?: string;
   error?: string;
   events: number;
+  panel?: ScriptPanel;
 };
 export type InjectionEvent = {
   script: string;
@@ -173,16 +182,44 @@ export type InjectionEvent = {
   sample: number;
   data: string;
 };
-export type Injections = { scripts: InjectedScript[]; events: InjectionEvent[]; dropped?: number };
+export type Injections = { scripts: InjectedScript[]; events: InjectionEvent[] };
+export type PackageStatus = "preparing" | "converting" | "building" | "ready" | "failed";
+export type PackageLog = { at: number; text: string };
+export type PackageSession = {
+  id: string;
+  createdAt: string;
+  updatedAt: string;
+  scripts: string[];
+  scriptSummaries: { id: string; purpose: string; sourceBytes: number }[];
+  arch: string;
+  port: number;
+  status: PackageStatus;
+  stage: string;
+  attempts: number;
+  model?: string;
+  dir: string;
+  sourceFile?: string;
+  dllFile?: string;
+  dllBytes?: number;
+  dllSha?: string;
+  buildLog?: string;
+  error?: string;
+  logs: PackageLog[];
+};
+type PackageAgent = { ask: (record: Case, prompt: string) => Promise<string>; model: string };
+const MAX_PACKAGE_SCRIPTS = 12;
+const MAX_PACKAGE_SOURCE_CHARS = 120000;
+const MAX_PACKAGE_ATTEMPTS = 3;
 type WireEvent = { script: string; type: string; at: number; data: string };
 type WireInject = { cmd: string; id: string; ok: boolean; error?: string };
-type WireReply = Observation & { events?: WireEvent[]; inject?: WireInject; eventsDropped?: number };
+type WireReply = Observation & { events?: WireEvent[]; inject?: WireInject };
 export type ObserverCommand =
   | "sample"
   | "stop"
   | "stop-close"
   | { cmd: "inject"; id: string; source: string; purpose: string }
-  | { cmd: "unload"; id: string };
+  | { cmd: "unload"; id: string }
+  | { cmd: "trigger"; id: string; action: string };
 export type ScriptInfo = {
   id: string;
   purpose: string;
@@ -192,10 +229,9 @@ export type ScriptInfo = {
   removedAt?: string;
   error?: string;
   events: number;
+  panel?: ScriptPanel;
 };
-const MAX_SCRIPTS = 4;
-const MAX_EVENT_CHARS = 4000;
-const MAX_STORED_EVENTS = 200;
+const MAX_PANEL_BUTTONS = 12;
 const MAX_SCRIPT_HISTORY = 12;
 
 type CallNote = {
@@ -268,6 +304,7 @@ type Case = {
   tests?: TestRun;
   dll?: DllInfo;
   injections?: Injections;
+  packaging?: PackageSession;
   // 之前观测会话累计的采样数；重新开始观测时新会话的采样编号从这里继续。
   sampleBase?: number;
   // 观测重连前累计的运行时长（毫秒），重连后新的 worker 计时从这里继续。
@@ -275,8 +312,11 @@ type Case = {
   chat?: {
     q: string;
     a: string;
+    thinking?: string;
+    images?: { file: string; name: string; mime: string; bytes: number }[];
     phase: string;
     source: string;
+    assistant?: "inject";
     time: number;
     action?: string;
     recording?: {
@@ -293,8 +333,14 @@ type Review = { goal: string; model: string; ask: (record: Case, prompt: string)
 
 // One private pipe per newly spawned child. Only fixed sample/stop commands and
 // AI-authored Frida probe scripts (sent over the pipe, never as process ids) are accepted.
+// Events stream back on the same pipe as they arrive (lines shaped {"events": [...]}); command
+// replies ({"result": ...}) are matched to the single in-flight request.
 // attach 模式重新连接到仍在运行的目标进程（不启动新进程），用于观测连接中断或服务重启后继续观测。
-function openObserver(sample: Sample, attach?: { pid: number; base: number }) {
+function openObserver(
+  sample: Sample,
+  options: { attach?: { pid: number; base: number }; onEvents?: (events: WireEvent[]) => void } = {},
+) {
+  const attach = options.attach;
   const args = ["-I", join(root, "worker.py"), attach ? "attach" : "watch", sample.path, sample.sha];
   if (attach) args.push(String(attach.pid), String(Math.max(1, attach.base)));
   const proc = spawn(python, args, {
@@ -306,12 +352,18 @@ function openObserver(sample: Sample, attach?: { pid: number; base: number }) {
   const replies = lines[Symbol.asyncIterator]();
   let closed = false;
   let chain: Promise<unknown> = Promise.resolve();
+  let pending: { resolve: (reply: WireReply) => void; reject: (error: Error) => void } | undefined;
+  let timer: NodeJS.Timeout | undefined;
   function close() {
     if (closed) return;
     closed = true;
     proc.stdin.end();
     lines.close();
     proc.stdout.destroy();
+    if (timer) clearTimeout(timer);
+    const waiting = pending;
+    pending = undefined;
+    waiting?.reject(Error("观测会话已断开。"));
   }
   function kill() {
     close();
@@ -322,28 +374,67 @@ function openObserver(sample: Sample, attach?: { pid: number; base: number }) {
   proc.on("error", close);
   proc.stdin.on("error", close);
   proc.stdout.on("error", close);
-  async function send(command?: ObserverCommand): Promise<WireReply> {
-    if (closed) throw Error("观测会话已断开。");
-    const object = typeof command === "object";
-    const timer = setTimeout(
-      () => {
-        close();
-        proc.kill();
-      },
-      command ? (object ? 15000 : 8000) : attach ? 30000 : 60000,
-    );
+  function settle(value: string) {
+    let parsed: any;
     try {
-      if (command) proc.stdin.write((typeof command === "string" ? command : JSON.stringify(command)) + "\n");
-      const line = await replies.next();
-      if (line.done) throw Error("观测器未返回结果，进程状态未知。");
-      const { result, error } = JSON.parse(line.value);
-      if (error) throw Error(error);
-      if (!result?.first?.modules?.length || result.sha !== sample.sha || !result.interactive)
-        throw Error("未获取到同一样本的有效快照。");
-      return result;
-    } finally {
-      clearTimeout(timer);
+      parsed = JSON.parse(value);
+    } catch {
+      return;
     }
+    if (Array.isArray(parsed?.events)) {
+      try {
+        options.onEvents?.(parsed.events);
+      } catch {}
+      return;
+    }
+    if (!pending) return;
+    const waiting = pending;
+    pending = undefined;
+    if (timer) clearTimeout(timer);
+    const { result, error } = parsed ?? {};
+    if (error) return waiting.reject(Error(error));
+    if (!result?.first?.modules?.length || result.sha !== sample.sha || !result.interactive)
+      return waiting.reject(Error("未获取到同一样本的有效快照。"));
+    waiting.resolve(result);
+  }
+  (async () => {
+    try {
+      for await (const line of replies) {
+        if (closed) break;
+        settle(line);
+      }
+    } catch {}
+    if (!closed) {
+      const waiting = pending;
+      pending = undefined;
+      if (timer) clearTimeout(timer);
+      waiting?.reject(Error("观测器未返回结果，进程状态未知。"));
+      close();
+    }
+  })();
+  function send(command?: ObserverCommand): Promise<WireReply> {
+    if (closed) return Promise.reject(Error("观测会话已断开。"));
+    return new Promise((resolve, reject) => {
+      pending = { resolve, reject };
+      timer = setTimeout(
+        () => {
+          pending = undefined;
+          close();
+          proc.kill();
+          reject(Error("观测器未返回结果，进程状态未知。"));
+        },
+        command ? (typeof command === "object" ? 15000 : 8000) : attach ? 30000 : 60000,
+      );
+      timer.unref?.();
+      try {
+        if (command) proc.stdin.write((typeof command === "string" ? command : JSON.stringify(command)) + "\n");
+      } catch (err) {
+        clearTimeout(timer);
+        pending = undefined;
+        close();
+        reject(err instanceof Error ? err : Error(String(err)));
+      }
+    });
   }
   // Serialize commands on the single pipe so concurrent sampling and injection replies never interleave.
   function request(command?: ObserverCommand): Promise<WireReply> {
@@ -526,16 +617,13 @@ function injectionMarkdown(c: Case) {
   ];
   if (events.length) {
     lines.push("", "| 脚本 | 类型 | 采样 | 数据 |", "|---|---|---:|---|");
-    for (const e of events.slice(-100))
+    for (const e of events)
       lines.push(
         "| " +
-          [md(e.script), e.type === "error" ? "错误" : "send", String(e.sample), md(e.data.slice(0, 300))]
-            .join(" | ") +
+          [md(e.script), e.type === "error" ? "错误" : "send", String(e.sample), md(e.data)].join(" | ") +
           " |",
       );
-    if (events.length > 100) lines.push("", "仅列出最近 100 条事件。");
   } else lines.push("", "尚未收到脚本回传的数据。");
-  if (c.injections?.dropped) lines.push("", `超出上限而丢弃的事件 ${c.injections.dropped} 条。`);
   lines.push("");
   return lines.join("\n");
 }
@@ -784,15 +872,12 @@ function mergeInjections(
   base: Injections | undefined,
   command: ObserverCommand,
   result: WireInject | undefined,
-  rawEvents: WireEvent[],
-  droppedFromWire: number,
   sample: number,
   at: string,
   ended: boolean,
 ): Injections | undefined {
   const scripts = (base?.scripts ?? []).map((s) => ({ ...s }));
-  const events = [...(base?.events ?? [])];
-  let dropped = (base?.dropped ?? 0) + (droppedFromWire || 0);
+  const events = base?.events ?? [];
   let touched = !!base;
   if (typeof command === "object" && command.cmd === "inject" && !scripts.some((s) => s.id === command.id)) {
     const ok = result?.ok === true;
@@ -814,34 +899,6 @@ function mergeInjections(
       touched = true;
     }
   }
-  for (const raw of rawEvents) {
-    if (!raw || typeof raw !== "object") continue;
-    const id = String(raw.script ?? "").slice(0, 16);
-    const entry = scripts.find((s) => s.id === id);
-    if (!entry) continue;
-    let data = "";
-    if (typeof raw.data === "string") data = raw.data;
-    else {
-      try {
-        data = JSON.stringify(raw.data ?? null);
-      } catch {
-        data = String(raw.data ?? "");
-      }
-    }
-    entry.events += 1;
-    events.push({
-      script: id,
-      type: raw.type === "error" ? "error" : "send",
-      at: Number.isFinite(Number(raw.at)) ? Number(raw.at) : 0,
-      sample,
-      data: data.slice(0, MAX_EVENT_CHARS),
-    });
-    touched = true;
-  }
-  if (events.length > MAX_STORED_EVENTS) {
-    dropped += events.length - MAX_STORED_EVENTS;
-    events.splice(0, events.length - MAX_STORED_EVENTS);
-  }
   if (ended) {
     for (const s of scripts)
       if (!s.removedAt) {
@@ -856,7 +913,51 @@ function mergeInjections(
     touched = true;
   }
   if (!touched) return base;
-  return { scripts, events, ...(dropped ? { dropped } : {}) };
+  return { scripts, events };
+}
+function toEvent(raw: WireEvent, sample: number): InjectionEvent | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const id = String(raw.script ?? "").slice(0, 16);
+  if (!id) return undefined;
+  let data = "";
+  if (typeof raw.data === "string") data = raw.data;
+  else {
+    try {
+      data = JSON.stringify(raw.data ?? null);
+    } catch {
+      data = String(raw.data ?? "");
+    }
+  }
+  return {
+    script: id,
+    type: raw.type === "error" ? "error" : "send",
+    at: Number.isFinite(Number(raw.at)) ? Number(raw.at) : 0,
+    sample,
+    data,
+  };
+}
+// 追加事件到已有脚本，不设条数或字符上限。
+function appendEvents(base: Injections | undefined, events: InjectionEvent[]): Injections | undefined {
+  if (!base || !events.length) return base;
+  const scripts = base.scripts.map((s) => ({ ...s }));
+  const out = base.events.slice();
+  let changed = false;
+  for (const event of events) {
+    const entry = scripts.find((s) => s.id === event.script);
+    if (!entry) continue;
+    entry.events += 1;
+    out.push(event);
+    changed = true;
+  }
+  return changed ? { scripts, events: out } : base;
+}
+// 新的 Frida 会话不会保留旧进程中载入的脚本；重连或重新启动后把它们标记为已停止。
+function stopInjectedScripts(injections: Injections | undefined, at: string, reason: string) {
+  if (!injections || !injections.scripts.some((s) => !s.removedAt)) return injections;
+  return {
+    ...injections,
+    scripts: injections.scripts.map((s) => (s.removedAt ? s : { ...s, removedAt: at, error: s.error ?? reason })),
+  };
 }
 
 export class Workflow {
@@ -866,13 +967,63 @@ export class Workflow {
   private observer?: ReturnType<typeof openObserver>;
   private refreshing?: Promise<Case>;
   private review?: Review;
+  private lastInject?: WireInject;
+  private deferredEvents: { caseId: string; event: InjectionEvent }[] = [];
+  private packagingJobs = new Set<string>();
+  private listeners = new Set<(c: Case) => void>();
+  private saveTimer?: NodeJS.Timeout;
   get pending() {
     return this.current?.phase === "observing" || this.current?.phase === "ended";
   }
+  // 订阅活动任务的实时变化（采样、流式事件、阶段切换），供 SSE 推送到工作台。
+  subscribe(fn: (c: Case) => void) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+  private notify(c: Case) {
+    for (const fn of this.listeners) {
+      try {
+        fn(c);
+      } catch {}
+    }
+  }
+  private scheduleSave(c: Case) {
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = undefined;
+      const cur = this.current;
+      if (cur && cur.id === c.id && cur.phase === "observing") this.save(cur);
+    }, 300);
+    this.saveTimer.unref?.();
+  }
+  // worker 实时推送脚本事件：直接追加到当前任务，不设条数或长度上限；脚本尚未登记时先暂存。
+  private onObserverEvents = (raw: WireEvent[]) => {
+    const c = this.current;
+    if (!c || c.phase !== "observing" || !Array.isArray(raw) || !raw.length) return;
+    const sample = c.dynamic?.samples ?? 0;
+    const scripts = c.injections?.scripts ?? [];
+    const fresh: InjectionEvent[] = [];
+    for (const item of raw) {
+      const event = toEvent(item, sample);
+      if (!event) continue;
+      if (scripts.some((s) => s.id === event.script)) fresh.push(event);
+      else this.deferredEvents.push({ caseId: c.id, event });
+    }
+    const injections = appendEvents(c.injections, fresh);
+    if (!injections || injections === c.injections) return;
+    const next = { ...c, injections };
+    this.current = next;
+    this.scheduleSave(next);
+    this.notify(next);
+  };
   disconnect() {
     this.observer?.close();
     this.observer = undefined;
     this.review = undefined;
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = undefined;
+    }
   }
   cancelReview() {
     this.review = undefined;
@@ -906,6 +1057,19 @@ export class Workflow {
     if (!/^[0-9a-f-]{36}$/.test(id)) throw Error("无效任务");
     const record = JSON.parse(readFileSync(join(this.dir, id, "case.json"), "utf8"));
     if (record.id !== id) throw Error("记录不匹配");
+    if (
+      record.packaging &&
+      ["preparing", "converting", "building"].includes(record.packaging.status) &&
+      !this.packagingJobs.has(id)
+    ) {
+      record.packaging = {
+        ...record.packaging,
+        status: "failed",
+        stage: "已中断",
+        error: "服务重启或任务重新读取时打包会话已中断，可重新开启打包会话或点击「重新编译」。",
+        updatedAt: new Date().toISOString(),
+      };
+    }
     // A saved PID is never authority to launch or close an application. Service restart
     // recovery (recover) may only re-attach for observation after verifying the main module name.
     if (record.phase === "observing") {
@@ -923,6 +1087,19 @@ export class Workflow {
     this.save(updated);
     if (this.current?.id === c.id) this.current = updated;
     return updated;
+  }
+  // 保存对话附带的图片到 cases/<任务 ID>/images/，聊天记录只保留文件元数据，避免把 base64 写进 case.json。
+  saveImage(id: string, data: string, mimeType: string, name = "图片") {
+    const ext = ({ "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" } as Record<string, string>)[mimeType];
+    if (!ext) throw Error("仅支持 PNG、JPEG、WebP、GIF 图片。");
+    if (!/^[a-f0-9-]{36}$/.test(id)) throw Error("无效任务");
+    const bytes = Buffer.from(data, "base64");
+    if (!bytes.length) throw Error("图片数据无效。");
+    const folder = join(this.dir, id, "images");
+    mkdirSync(folder, { recursive: true });
+    const file = randomUUID() + "." + ext;
+    writeFileSync(join(folder, file), bytes);
+    return { file, name: String(name || "图片").slice(0, 120), mime: mimeType, bytes: bytes.length };
   }
   saveFeature(id: string, input: Partial<FeatureDoc>) {
     const c = this.read(id);
@@ -1170,11 +1347,12 @@ export class Workflow {
       removedAt: s.removedAt,
       error: s.error,
       events: s.events,
+      ...(s.panel ? { panel: s.panel } : {}),
     }));
   }
   async injectScript(
     id: string,
-    input: { source?: unknown; purpose?: unknown; waitMs?: unknown },
+    input: { source?: unknown; purpose?: unknown },
   ): Promise<{
     ok: boolean;
     id: string;
@@ -1182,7 +1360,6 @@ export class Workflow {
     sample?: number;
     events?: InjectionEvent[];
     eventCount?: number;
-    eventsTruncated?: boolean;
     scripts?: ScriptInfo[];
   }> {
     if (this.busy) throw Error("工作台正忙，请稍后再试。");
@@ -1197,15 +1374,10 @@ export class Workflow {
       typeof input?.purpose === "string"
         ? input.purpose.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 120)
         : "";
-    const waitMs = Math.max(
-      0,
-      Math.min(5000, Number.isFinite(Number(input?.waitMs)) ? Number(input.waitMs) : 1500),
-    );
     const scripts = c.injections?.scripts ?? [];
-    if (scripts.filter((s) => !s.removedAt).length >= MAX_SCRIPTS)
-      throw Error("同时最多运行 4 个注入脚本，请先卸载不用的脚本。");
     const nextNum = scripts.reduce((m, s) => Math.max(m, parseInt(s.id.replace(/\D/g, ""), 10) || 0), 0) + 1;
     const scriptId = "p" + nextNum;
+    // 注入后立即返回；事件通过流式通道持续回传，不设条数或长度上限。
     const after = await this.capture(c, { cmd: "inject", id: scriptId, source, purpose });
     const entry = after.injections?.scripts.find((s) => s.id === scriptId);
     if (!entry || entry.error) {
@@ -1216,19 +1388,14 @@ export class Workflow {
         scripts: this.scriptList(after),
       };
     }
-    if (waitMs > 0) await new Promise((ok) => setTimeout(ok, waitMs));
-    let latest = this.current?.id === id ? this.current : this.read(id);
-    if (latest.phase === "observing" && latest.dynamic?.status === "running") latest = await this.refresh(id);
-    const events = (latest.injections?.events ?? []).filter((e) => e.script === scriptId);
-    const current = latest.injections?.scripts.find((s) => s.id === scriptId);
+    const events = (after.injections?.events ?? []).filter((e) => e.script === scriptId);
     return {
       ok: true,
       id: scriptId,
       sample: entry.sample,
-      events: events.slice(-40).map((e) => ({ ...e, data: e.data.slice(0, 2000) })),
-      eventCount: current?.events ?? events.length,
-      ...(events.length > 40 ? { eventsTruncated: true } : {}),
-      scripts: this.scriptList(latest),
+      events,
+      eventCount: entry.events,
+      scripts: this.scriptList(after),
     };
   }
   async unloadScript(id: string, scriptId: string) {
@@ -1263,6 +1430,73 @@ export class Workflow {
       scripts: this.scriptList(after),
     };
   }
+  // 把正在运行的注入脚本注册为「Frida 注入」视图的控制面板：面板实时显示该脚本的日志，按钮通过 worker 调用脚本。
+  async registerPanel(
+    id: string,
+    input: { scriptId?: unknown; title?: unknown; description?: unknown; buttons?: unknown },
+  ) {
+    if (this.busy) throw Error("工作台正忙，请稍后再试。");
+    const c = this.read(id);
+    if (this.current?.id !== id) throw Error("只能为当前任务注册控制面板。");
+    if (c.phase !== "observing" || c.dynamic?.status !== "running")
+      throw Error("Frida 正在运行时才能注册控制面板。");
+    const sid = typeof input?.scriptId === "string" ? input.scriptId.trim() : "";
+    const entry = (c.injections?.scripts ?? []).find((s) => s.id === sid);
+    if (!entry || entry.removedAt) throw Error("只能把正在运行的注入脚本注册到控制面板。");
+    const clean = (value: unknown, limit: number) =>
+      typeof value === "string" ? value.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, limit) : "";
+    const title = clean(input?.title, 60);
+    if (!title) throw Error("面板标题不能为空（最多 60 个字符）。");
+    const description = clean(input?.description, 300);
+    const rawButtons = Array.isArray(input?.buttons) ? input.buttons : [];
+    if (rawButtons.length > MAX_PANEL_BUTTONS) throw Error("面板按钮最多 12 个。");
+    const buttons: ScriptButton[] = [];
+    for (const item of rawButtons) {
+      const bid = typeof (item as any)?.id === "string" ? (item as any).id.trim() : "";
+      const label = typeof (item as any)?.label === "string" ? (item as any).label.trim() : "";
+      if (!/^[A-Za-z_][A-Za-z0-9_-]{0,39}$/.test(bid))
+        throw Error("按钮 id 需以字母或下划线开头，只含字母、数字、下划线和连字符（最多 40 个字符）。");
+      if (!label || label.length > 30) throw Error("按钮文字应为 1–30 个字符。");
+      if (buttons.some((b) => b.id === bid)) throw Error("按钮 id 重复：" + bid);
+      buttons.push({ id: bid, label });
+    }
+    const panel: ScriptPanel = {
+      title,
+      ...(description ? { description } : {}),
+      buttons,
+      registeredAt: new Date().toISOString(),
+    };
+    const injections: Injections = {
+      ...c.injections!,
+      scripts: c.injections!.scripts.map((s) => (s.id === sid ? { ...s, panel } : s)),
+    };
+    const next: Case = { ...c, injections };
+    this.current = next;
+    this.save(next);
+    this.notify(next);
+    return { ok: true, id: sid, panel, scripts: this.scriptList(next) };
+  }
+  // 点击控制面板按钮：通过 worker 把动作消息 post 给脚本，处理结果作为日志事件流式回传。
+  async triggerScript(id: string, scriptId: string, action: string) {
+    if (this.busy) throw Error("工作台正忙，请稍后再试。");
+    const c = this.read(id);
+    if (this.current?.id !== id) throw Error("只能为当前任务触发面板按钮。");
+    if (c.phase !== "observing" || c.dynamic?.status !== "running" || !this.observer)
+      throw Error("Frida 正在运行时才能触发面板按钮。");
+    const sid = String(scriptId ?? "").trim();
+    const entry = (c.injections?.scripts ?? []).find((s) => s.id === sid);
+    if (!entry || entry.removedAt) throw Error("脚本未在运行，请重新注入并注册面板。");
+    const act = String(action ?? "").trim();
+    if (!entry.panel?.buttons?.some((b) => b.id === act)) throw Error("面板按钮不存在。");
+    const after = await this.capture(c, { cmd: "trigger", id: sid, action: act });
+    const wire = this.lastInject;
+    if (!wire?.ok)
+      throw Error(
+        wire?.error ||
+          (after.phase === "observing" ? "触发失败，脚本可能已停止。" : "观测已结束，无法触发面板按钮。"),
+      );
+    return { ok: true, id: sid, action: act, sample: after.dynamic?.samples ?? 0 };
+  }
   async readInjections(id: string, scriptId?: string) {
     const c0 = this.read(id);
     if (c0.phase === "observing" && c0.dynamic?.status === "running" && c0.id === this.current?.id)
@@ -1277,11 +1511,354 @@ export class Workflow {
       available: running,
       scripts: this.scriptList(c),
       total: filtered.length,
-      dropped: c.injections?.dropped ?? 0,
-      events: filtered.slice(-40).map((e) => ({ ...e, data: e.data.slice(0, 2000) })),
-      ...(filtered.length > 40 ? { eventsTruncated: true } : {}),
+      events: filtered,
       ...(running ? {} : { note: "Frida 观测已结束，不能再注入或读取新事件，只能引用已保存的数据。" }),
     };
+  }
+
+  // ---------- MinHook 打包会话：注入助手把选中的 Frida 脚本转换为原生钩子并编译为 DLL ----------
+  private updateRecord(id: string, mutate: (c: Case) => Case) {
+    const base = this.current?.id === id ? this.current : this.read(id);
+    const next = mutate(base);
+    if (this.current?.id === id) this.current = next;
+    this.save(next);
+    this.notify(next);
+    return next;
+  }
+  private writePackageManifest(c: Case) {
+    const p = c.packaging;
+    if (!p) return;
+    const dir = join(this.dir, c.id, p.dir);
+    mkdirSync(dir, { recursive: true });
+    const manifest = {
+      caseId: c.id,
+      id: p.id,
+      status: p.status,
+      stage: p.stage,
+      arch: p.arch,
+      port: p.port,
+      websocket: "ws://127.0.0.1:" + p.port,
+      scripts: p.scripts,
+      scriptSummaries: p.scriptSummaries,
+      dll: p.dllFile ? { file: p.dllFile, bytes: p.dllBytes, sha256: p.dllSha } : null,
+      source: p.sourceFile ?? null,
+      attempts: p.attempts,
+      model: p.model,
+      error: p.error,
+      updatedAt: p.updatedAt,
+    };
+    writeFileSync(join(dir, "package.json"), JSON.stringify(manifest, null, 2), "utf8");
+  }
+  private packageUpdate(id: string, pkgId: string, mutate: (p: PackageSession) => PackageSession) {
+    const next = this.updateRecord(id, (c) => {
+      if (!c.packaging || c.packaging.id !== pkgId) return c;
+      const packaging = { ...mutate(c.packaging), updatedAt: new Date().toISOString() };
+      return { ...c, packaging };
+    });
+    try {
+      this.writePackageManifest(next);
+    } catch {}
+    return next;
+  }
+  private appendPackageChat(id: string, pkgId: string, text: string) {
+    this.updateRecord(id, (c) => {
+      if (!c.packaging || c.packaging.id !== pkgId) return c;
+      return {
+        ...c,
+        chat: [
+          ...(c.chat ?? []),
+          {
+            q: "",
+            a: text,
+            source: "打包会话",
+            assistant: "inject",
+            action: "package",
+            phase: c.phase,
+            time: Date.now(),
+          },
+        ],
+      };
+    });
+  }
+  private appendPackageLog(p: PackageSession, text: string, extra: Partial<PackageSession> = {}): PackageSession {
+    const logs = [...p.logs, { at: Date.now(), text: String(text).slice(0, 2000) }].slice(-80);
+    return { ...p, ...extra, logs };
+  }
+  async startPackaging(
+    id: string,
+    input: { scripts?: unknown; port?: unknown },
+    agent: PackageAgent,
+  ): Promise<{ record: Case; packaging: PackageSession }> {
+    if (!agent || typeof agent.ask !== "function") throw Error("打包会话需要可用的模型。");
+    const c = this.read(id);
+    if (this.packagingJobs.has(id)) throw Error("当前任务的打包会话仍在进行中，请等待完成。");
+    const arch = c.sample.arch;
+    if (!(PACKAGE_TARGETS as Record<string, string>)[arch])
+      throw Error("MinHook 打包仅支持 x64 与 x86 样本；当前样本为 " + (arch || "未知") + "（ARM64 不支持）。");
+    const rawScripts = Array.isArray(input?.scripts) ? input.scripts : [];
+    const ids = [...new Set(rawScripts.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean))];
+    if (!ids.length) throw Error("请先选择至少一个注入脚本。");
+    if (ids.length > MAX_PACKAGE_SCRIPTS) throw Error("一次最多打包 " + MAX_PACKAGE_SCRIPTS + " 个脚本。");
+    const allScripts = c.injections?.scripts ?? [];
+    const selected: InjectedScript[] = [];
+    for (const sid of ids) {
+      const script = allScripts.find((s) => s.id === sid);
+      if (!script) throw Error("注入脚本不存在：" + sid);
+      if (!script.source?.trim()) throw Error("脚本 " + sid + " 没有可打包的源码。");
+      selected.push(script);
+    }
+    const totalChars = selected.reduce((n, s) => n + s.source.length, 0);
+    if (totalChars > MAX_PACKAGE_SOURCE_CHARS)
+      throw Error("所选脚本源码总计超过 " + MAX_PACKAGE_SOURCE_CHARS + " 字符，请减少脚本数量。");
+    const port = input?.port === undefined || input?.port === null || input?.port === "" ? 17654 : Number(input.port);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535)
+      throw Error("WebSocket 端口应为 1024–65535 之间的整数。");
+    const at = new Date().toISOString();
+    const dir = join(this.dir, id, "package");
+    mkdirSync(dir, { recursive: true });
+    for (const name of ["TracePiHooks.dll", "hooks.gen.cpp", "build.log"]) {
+      try {
+        rmSync(join(dir, name), { force: true });
+      } catch {}
+    }
+    const sample = c.sample;
+    writeFileSync(
+      join(dir, "scripts.json"),
+      JSON.stringify(
+        {
+          caseId: id,
+          createdAt: at,
+          arch,
+          port,
+          sample: {
+            name: sample.name,
+            arch,
+            format: sample.format,
+            kind: sample.kind ?? "exe",
+            entry: sample.entry,
+            image: sample.image,
+            imports: (sample.imports ?? []).map((i) => i.name),
+            exports: (sample.exports ?? []).map((e) => e.name),
+            companions: (sample.files ?? []).filter((f) => f.kind !== "file").map((f) => ({ name: f.name, kind: f.kind })),
+          },
+          scripts: selected.map((s) => ({
+            id: s.id,
+            purpose: s.purpose || "",
+            injectedAt: s.injectedAt,
+            removedAt: s.removedAt,
+            error: s.error,
+            source: s.source,
+          })),
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    const packaging: PackageSession = {
+      id: randomUUID(),
+      createdAt: at,
+      updatedAt: at,
+      scripts: ids,
+      scriptSummaries: selected.map((s) => ({
+        id: s.id,
+        purpose: s.purpose || "（未填写用途）",
+        sourceBytes: Buffer.byteLength(s.source, "utf8"),
+      })),
+      arch,
+      port,
+      status: "preparing",
+      stage: "等待注入助手转换脚本",
+      attempts: 0,
+      model: agent.model,
+      dir: "package",
+      logs: [{ at: Date.now(), text: "打包会话已创建：将脚本 " + ids.join("、") + " 转换为 MinHook DLL（WebSocket 端口 " + port + "）。" }],
+    };
+    this.packagingJobs.add(id);
+    let next: Case;
+    try {
+      next = this.updateRecord(id, (cur) => ({ ...cur, packaging }));
+      this.writePackageManifest(next);
+    } catch (err) {
+      this.packagingJobs.delete(id);
+      throw err;
+    }
+    const snapshot = selected.map((s) => ({ ...s }));
+    void Promise.resolve()
+      .then(() => this.runPackaging(id, packaging.id, snapshot, agent))
+      .catch((err) => {
+        const message = (err instanceof Error ? err.message : String(err)).slice(0, 1500);
+        try {
+          this.packageUpdate(id, packaging.id, (p) => this.appendPackageLog(p, "打包失败：" + message, { status: "failed", stage: "失败", error: message }));
+        } catch {}
+      })
+      .finally(() => this.packagingJobs.delete(id));
+    return { record: next, packaging };
+  }
+  private async runPackaging(id: string, pkgId: string, scripts: InjectedScript[], agent: PackageAgent) {
+    let previous = "";
+    let promptError = "";
+    for (let attempt = 1; attempt <= MAX_PACKAGE_ATTEMPTS; attempt++) {
+      const record = this.read(id);
+      const pkg = record.packaging;
+      if (!pkg || pkg.id !== pkgId) return;
+      const prompt = buildPackagingPrompt({
+        sample: record.sample,
+        scripts,
+        port: pkg.port,
+        arch: pkg.arch,
+        attempt,
+        previousSource: previous.slice(-40000),
+        previousError: promptError,
+      });
+      this.packageUpdate(id, pkgId, (p) =>
+        this.appendPackageLog(p, "第 " + attempt + " 次：注入助手正在把脚本转换为 MinHook 原生钩子…", {
+          status: "converting",
+          stage: "注入助手转换脚本（第 " + attempt + "/" + MAX_PACKAGE_ATTEMPTS + " 次）",
+          attempts: attempt,
+          error: undefined,
+        }),
+      );
+      let answer: string;
+      try {
+        answer = String(await agent.ask(record, prompt));
+      } catch (err) {
+        const message = (err instanceof Error ? err.message : String(err)).slice(0, 1500);
+        this.packageUpdate(id, pkgId, (p) =>
+          this.appendPackageLog(p, "模型调用失败：" + message, { status: "failed", stage: "模型调用失败", error: message }),
+        );
+        this.appendPackageChat(
+          id,
+          pkgId,
+          "打包会话失败：第 " + attempt + " 次调用模型出错（" + message.slice(0, 300) + "）。可在注入助手中检查模型配置后重新开启打包会话。",
+        );
+        return;
+      }
+      const source = extractHooksSource(answer);
+      if (!source) {
+        const message = "模型没有返回 <tracepi-hooks> 源码。";
+        promptError = message;
+        previous = String(answer).slice(-20000);
+        this.packageUpdate(id, pkgId, (p) =>
+          this.appendPackageLog(p, "第 " + attempt + " 次：" + message, { status: "converting" }),
+        );
+        if (attempt === MAX_PACKAGE_ATTEMPTS) {
+          this.packageUpdate(id, pkgId, (p) => ({ ...p, status: "failed", stage: "生成失败", error: message }));
+          this.appendPackageChat(
+            id,
+            pkgId,
+            "打包会话失败：注入助手连续 " + MAX_PACKAGE_ATTEMPTS + " 次没有返回 <tracepi-hooks> 源码。可在注入助手中直接编写或修复 cases/" + id + "/package/hooks.gen.cpp。",
+          );
+          return;
+        }
+        continue;
+      }
+      previous = source;
+      this.packageUpdate(id, pkgId, (p) =>
+        this.appendPackageLog(p, "第 " + attempt + " 次：已收到 hooks.gen.cpp（" + source.length + " 字符），正在编译 MinHook DLL…", {
+          status: "building",
+          stage: "编译 MinHook DLL（第 " + attempt + "/" + MAX_PACKAGE_ATTEMPTS + " 次）",
+          sourceFile: "hooks.gen.cpp",
+        }),
+      );
+      const dir = join(this.dir, id, "package");
+      const result = compilePackage({ dir, arch: pkg.arch, source, port: pkg.port });
+      if (result.ok) {
+        const logTail = String(result.log || "").slice(-8000);
+        this.packageUpdate(id, pkgId, (p) =>
+          this.appendPackageLog(
+            p,
+            "编译成功：TracePiHooks.dll（" + result.dllBytes + " 字节），WebSocket 端口 " + p.port + "。",
+            {
+              status: "ready",
+              stage: "打包完成",
+              dllFile: result.dllFile,
+              dllBytes: result.dllBytes,
+              dllSha: result.dllSha,
+              buildLog: logTail,
+              error: undefined,
+            },
+          ),
+        );
+        this.appendPackageChat(
+          id,
+          pkgId,
+          "打包会话完成：已把脚本 " + pkg.scripts.join("、") + " 编译为 MinHook DLL（cases/" + id + "/package/TracePiHooks.dll）。\n" +
+            "默认 WebSocket：ws://127.0.0.1:" + pkg.port + "（DLL 加载后自动启动，仅绑定本机回环地址）。\n" +
+            "外部命令：list / enable / disable / action / events / ping；钩子数据会以 event 消息推送。\n" +
+            "共尝试 " + attempt + " 次。",
+        );
+        return;
+      }
+      const errorText = String(result.error || result.log || "编译失败").slice(0, 1500);
+      promptError = errorText;
+      this.packageUpdate(id, pkgId, (p) =>
+        this.appendPackageLog(p, "第 " + attempt + " 次编译失败：" + errorText.split("\n")[0].slice(0, 400), {
+          status: "converting",
+          buildLog: String(result.log || "").slice(-8000),
+          error: attempt === MAX_PACKAGE_ATTEMPTS ? errorText : undefined,
+        }),
+      );
+      if (attempt === MAX_PACKAGE_ATTEMPTS) {
+        this.packageUpdate(id, pkgId, (p) => ({
+          ...p,
+          status: "failed",
+          stage: "编译失败",
+          error: errorText,
+          buildLog: String(result.log || "").slice(-8000),
+        }));
+        this.appendPackageChat(
+          id,
+          pkgId,
+          "打包会话失败：" + attempt + " 次尝试后仍未通过编译。错误摘要：" + errorText.slice(0, 500) + "。可在右侧重新编译，或切换到注入助手说明“修复打包编译错误”。",
+        );
+        return;
+      }
+    }
+  }
+  async rebuildPackage(id: string): Promise<{ record: Case; packaging: PackageSession }> {
+    if (this.packagingJobs.has(id)) throw Error("当前任务的打包会话仍在进行中，请等待完成。");
+    const c = this.read(id);
+    const p = c.packaging;
+    if (!p) throw Error("当前任务还没有打包会话，请先开启打包会话。");
+    const dir = join(this.dir, id, p.dir);
+    const sourceFile = join(dir, "hooks.gen.cpp");
+    if (!existsSync(sourceFile)) throw Error("找不到 hooks.gen.cpp，请先开启打包会话让注入助手生成源码，或让注入助手在 package 目录中创建并编译。");
+    const source = readFileSync(sourceFile, "utf8");
+    const result = compilePackage({ dir, arch: p.arch, source, port: p.port });
+    const at = Date.now();
+    const base = this.packageUpdate(id, p.id, (cur) => ({
+      ...cur,
+      status: "building",
+      stage: "重新编译 MinHook DLL",
+      logs: [...cur.logs, { at, text: "重新编译 hooks.gen.cpp…" }].slice(-80),
+    }));
+    let next: Case;
+    if (result.ok) {
+      next = this.packageUpdate(id, p.id, (cur) =>
+        this.appendPackageLog(cur, "重新编译成功：TracePiHooks.dll（" + result.dllBytes + " 字节）。", {
+          status: "ready",
+          stage: "打包完成",
+          dllFile: result.dllFile,
+          dllBytes: result.dllBytes,
+          dllSha: result.dllSha,
+          buildLog: String(result.log || "").slice(-8000),
+          error: undefined,
+        }),
+      );
+    } else {
+      const errorText = String(result.error || result.log || "编译失败").slice(0, 1500);
+      next = this.packageUpdate(id, p.id, (cur) =>
+        this.appendPackageLog(cur, "重新编译失败：" + errorText.split("\n")[0].slice(0, 400), {
+          status: "failed",
+          stage: "编译失败",
+          error: errorText,
+          buildLog: String(result.log || "").slice(-8000),
+        }),
+      );
+    }
+    void base;
+    return { record: next, packaging: next.packaging! };
   }
 
   applyWatchRule(
@@ -1641,8 +2218,14 @@ export class Workflow {
     this.busy = true;
     try {
       const prior: Case = c;
+      const stopped = stopInjectedScripts(
+        c.injections,
+        new Date().toISOString(),
+        "重新启动后脚本已停止，需要重新注入。",
+      );
       const base: Case = {
         ...c,
+        ...(stopped ? { injections: stopped } : {}),
         phase: "static",
         dynamic: undefined,
         error: undefined,
@@ -1665,12 +2248,13 @@ export class Workflow {
         if (/\[S[12]\]/.test(plan) && !/\[D\d+\]/.test(plan)) base.review.plan = plan.slice(0, 1200);
       }
       base.observedAt = new Date().toISOString();
-      this.observer = openObserver(base.sample);
+      this.deferredEvents = [];
+      this.observer = openObserver(base.sample, { onEvents: this.onObserverEvents });
       this.review = review;
       let next: Case;
       try {
         const raw = await this.observer.request();
-        const { events: _events, inject: _inject, eventsDropped: _dropped, ...snapshot } = raw;
+        const { events: _events, inject: _inject, ...snapshot } = raw;
         const d: Observation = {
           ...snapshot,
           samples: (base.sampleBase ?? 0) + (snapshot.samples ?? 0),
@@ -1756,7 +2340,7 @@ export class Workflow {
     const base = Math.max(1, (d.samples ?? 1) - (c.sampleBase ?? 0));
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt) await new Promise((ok) => setTimeout(ok, 500));
-      const obs = openObserver(c.sample, { pid: d.pid, base });
+      const obs = openObserver(c.sample, { attach: { pid: d.pid, base }, onEvents: this.onObserverEvents });
       try {
         const raw = await obs.request();
         if (raw.status === "disconnected") {
@@ -1801,6 +2385,9 @@ export class Workflow {
         continue;
       }
       saved.elapsedBase = saved.dynamic.elapsed ?? 0;
+      const resumedAt = new Date().toISOString();
+      const stopped = stopInjectedScripts(saved.injections, resumedAt, "TracePi 重新启动后脚本已停止，需要重新注入。");
+      if (stopped) saved = { ...saved, injections: stopped };
       saved.chat = [
         ...(saved.chat ?? []),
         {
@@ -1855,8 +2442,8 @@ export class Workflow {
     if (!reply) reply = { ...c.dynamic!, status: "disconnected" };
     const rawEvents = failed || !Array.isArray(reply.events) ? [] : reply.events;
     const wireInject = failed ? undefined : reply.inject;
-    const droppedFromWire = failed ? 0 : Number(reply.eventsDropped) || 0;
-    const { events: _events, inject: _inject, eventsDropped: _dropped, ...snapshot } = reply;
+    this.lastInject = wireInject;
+    const { events: _events, inject: _inject, ...snapshot } = reply;
     const base = this.current?.id === c.id ? this.current : c;
     // worker 每次启动从 1 计数；加上 sampleBase 让采样编号跨观测会话连续递增。
     // 重连后的新 worker 从上次的采样编号继续，运行时长也从上次累计值继续。
@@ -1878,20 +2465,26 @@ export class Workflow {
       wireInject ?? (failed && typeof command === "object" && command.cmd === "inject"
         ? { cmd: "inject", id: command.id, ok: false, error: "观测连接中断，脚本未注入。" }
         : undefined),
-      rawEvents,
-      droppedFromWire,
       d.samples ?? base.dynamic?.samples ?? 0,
       at,
       phase === "ended",
     );
+    // 事件流可能先于注入结果到达：脚本登记后把暂存事件补上；也兼容观测回复中直接携带的事件。
+    const sampleNo = d.samples ?? base.dynamic?.samples ?? 0;
+    const buffered = rawEvents.map((r) => toEvent(r, sampleNo)).filter(Boolean) as InjectionEvent[];
+    if (injections && buffered.length) injections = appendEvents(injections, buffered) ?? injections;
+    if (injections && this.deferredEvents.length) {
+      const late = this.deferredEvents.filter(
+        (item) => item.caseId === base.id && injections!.scripts.some((s) => s.id === item.event.script),
+      );
+      if (late.length) {
+        this.deferredEvents = this.deferredEvents.filter((item) => !late.includes(item));
+        injections = appendEvents(injections, late.map((item) => item.event)) ?? injections;
+      }
+    }
     // 重连后的进程里不再有之前的注入脚本，全部标记为已停止。
     if (reconnected && injections)
-      injections = {
-        ...injections,
-        scripts: injections.scripts.map((s) =>
-          s.removedAt ? s : { ...s, removedAt: at, error: s.error ?? "观测重连后脚本已停止，需要重新注入。" },
-        ),
-      };
+      injections = stopInjectedScripts(injections, at, "观测重连后脚本已停止，需要重新注入。") ?? injections;
     const next: Case = {
       ...base,
       dynamic: d,
@@ -1932,6 +2525,7 @@ export class Workflow {
       ];
     }
     this.current = next;
+    if (next.phase === "ended") this.deferredEvents = this.deferredEvents.filter((item) => item.caseId !== base.id);
     if (
       next.phase === "ended" ||
       reconnected ||
@@ -1940,6 +2534,7 @@ export class Workflow {
       JSON.stringify(base.dynamic?.last) !== JSON.stringify(d.last)
     )
       this.save(next);
+    this.notify(next);
     return next;
   }
 
@@ -2036,26 +2631,30 @@ export function injectionEvidence(c: Case) {
     active: !s.removedAt,
     sample: s.sample,
     events: s.events,
+    ...(s.panel
+      ? { panel: { title: s.panel.title, buttons: s.panel.buttons.map((b) => b.id) } }
+      : {}),
     ...(s.error ? { error: s.error } : {}),
   }));
-  const events = (c.injections?.events ?? []).slice(-20).map((e) => ({
+  // 事件完整回传，不截断条数或内容长度。
+  const events = (c.injections?.events ?? []).map((e) => ({
     script: e.script,
     type: e.type,
     sample: e.sample,
     at: e.at,
-    data: e.data.slice(0, 600),
+    data: e.data,
   }));
-  const dropped = c.injections?.dropped ?? 0;
   if (running)
     return {
       available: true,
       tool: "frida_inject",
       note:
         "Frida 会话正在运行，注入已自动开启：主聊天可以编写 Frida JavaScript 程序并通过 frida_inject 注入当前进程，动态获取函数调用、入参、返回值等数据。" +
-        "脚本在目标进程内运行，用 send(数据) 回传，注入后随采样返回；可用 action=events 读取新事件，action=unload 卸载脚本。",
+        "脚本在目标进程内运行，用 send(数据) 回传；注入后立即返回脚本编号，事件实时流式推送到工作台并保存在当前任务，返回不设条数或长度上限；" +
+        "可用 action=events 读取全部事件，action=unload 卸载脚本。需要控制面板（顶部「Frida 注入」按钮切换的右侧视图：实时日志与触发按钮）时，参照 templates/frida-panel.js 模板编写脚本，" +
+        "测试通过后用 action=register 注册正在运行的脚本（title、可选 description 与 buttons）。",
       scripts,
       events,
-      ...(dropped ? { dropped } : {}),
     };
   if (!scripts.length && !events.length) return undefined;
   return {
@@ -2063,7 +2662,6 @@ export function injectionEvidence(c: Case) {
     note: "Frida 观测已结束，不能再注入脚本或获取新事件，只能引用已采集的事件。",
     scripts,
     events,
-    ...(dropped ? { dropped } : {}),
   };
 }
 export function evidence(c: Case) {
@@ -2145,6 +2743,23 @@ export function evidence(c: Case) {
     comparison: compare(c),
     watch: (c.watches ?? []).length ? watchBrief(c) : undefined,
     injection: injectionEvidence(c),
+    packaging: c.packaging
+      ? {
+          status: c.packaging.status,
+          stage: c.packaging.stage,
+          scripts: c.packaging.scriptSummaries,
+          arch: c.packaging.arch,
+          port: c.packaging.port,
+          websocket: "ws://127.0.0.1:" + c.packaging.port,
+          attempts: c.packaging.attempts,
+          dir: "cases/" + c.id + "/" + c.packaging.dir,
+          dll: c.packaging.dllFile
+            ? { file: c.packaging.dllFile, bytes: c.packaging.dllBytes, sha256: c.packaging.dllSha }
+            : undefined,
+          buildLog: c.packaging.status === "failed" ? c.packaging.buildLog?.slice(-1600) : undefined,
+          error: c.packaging.error?.slice(0, 900),
+        }
+      : undefined,
     tests: c.tests
       ? {
           total: c.tests.results.length,
@@ -2160,7 +2775,7 @@ export function evidence(c: Case) {
 }
 
 // 对模型开放的全部工具：任务证据与 Frida 注入，以及文件读写（read/write/edit/grep/find/ls）
-// 和命令执行（bash/powershell，可用来运行脚本或删除文件）。
+// 和命令执行（bash/powershell，可用来运行脚本、静态研究或删除文件）。
 export const AGENT_TOOLS = [
   "reverse_evidence",
   "frida_inject",
@@ -2196,7 +2811,7 @@ export function register(
     name: "reverse_evidence",
     label: "当前分析证据",
     description:
-      "获取当前任务最新证据。injection.available 为 true 时表示 Frida 正在运行，可编写程序通过 frida_inject 注入并动态获取数据。可用 next 建议界面操作，只展示给用户选择，不执行操作。",
+      "获取当前任务最新证据。静态研究（PE/编译信息、字符串、函数、反汇编、交叉引用、同目录 DLL）通过 shell 调用 worker.py 的 peinfo/strings/functions/disasm/xrefs 命令完成；injection.available 为 true 时表示 Frida 正在运行，可编写程序通过 frida_inject 注入并调试、验证运行时数据。可用 next 建议界面操作，只展示给用户选择，不执行操作。",
     parameters: Type.Object({
       next: Type.Optional(
         Type.Union(["static", "run", "dynamic", "report", "export", "pick"].map((v) => Type.Literal(v))),
@@ -2213,18 +2828,31 @@ export function register(
     name: "frida_inject",
     label: "注入 Frida 脚本",
     description:
-      "Frida 观测运行中（聊天框下方「Frida」开关已打开）时，把 AI 编写的 Frida JavaScript 程序注入当前进程并取回 send() 回传的数据。action=inject 需要 script（最多 20000 字符），等待 waitMs 毫秒后返回已收集事件；action=events 读取新事件（可用 id 过滤）；action=unload 需要 id 卸载脚本；action=list 查看脚本。injection.available 为 false（Frida 未运行或观测已结束）时不能注入。",
+      "Frida 观测运行中（聊天框下方「Frida」开关已打开）时，把 AI 编写的 Frida JavaScript 程序注入当前进程。事件通过流式通道实时推送并保存在当前任务，接口不设返回条数或长度上限。" +
+      "action=inject 需要 script（最多 20000 字符，同时运行的脚本数量不限），注入后立即返回脚本编号（如 p1），send() 回传的数据随后实时到达；" +
+      "action=events 读取该脚本的全部事件（可用 id 过滤）；action=unload 需要 id 卸载脚本；action=list 查看脚本；" +
+      "action=register 把正在运行的脚本注册为「Frida 注入」视图的控制面板：需要 id（脚本编号）、title（面板标题）、可选 description 与 buttons（[{id, label}]，id 对应模板 handlers 中的函数名，用户点击按钮时执行该函数并把结果作为日志回传）。" +
+      "控制面板脚本模板见 templates/frida-panel.js。injection.available 为 false（Frida 未运行或观测已结束）时不能注入。",
     parameters: Type.Object({
       action: Type.Optional(
         Type.Union(
-          ["inject", "events", "unload", "list"].map((v) => Type.Literal(v)),
-          { description: "inject 注入并收集；events 读取事件；unload 卸载；list 查看脚本。" },
+          ["inject", "events", "unload", "list", "register"].map((v) => Type.Literal(v)),
+          { description: "inject 注入（事件流式回传）；events 读取全部事件；unload 卸载；list 查看脚本；register 注册控制面板。" },
         ),
       ),
-      script: Type.Optional(Type.String({ description: "Frida JavaScript 源码，用 send(数据) 回传；最多 20000 字符。" })),
+      script: Type.Optional(
+        Type.String({ description: "Frida JavaScript 源码，用 send(数据) 回传日志；可按 templates/frida-panel.js 模板编写；最多 20000 字符。" }),
+      ),
       purpose: Type.Optional(Type.String({ description: "脚本用途的简短说明。" })),
-      id: Type.Optional(Type.String({ description: "脚本编号（如 p1），用于 events 过滤或 unload。" })),
-      waitMs: Type.Optional(Type.Number({ description: "注入后等待收集的毫秒数（0–5000，默认 1500）。" })),
+      id: Type.Optional(Type.String({ description: "脚本编号（如 p1），用于 events 过滤、unload 或 register。" })),
+      title: Type.Optional(Type.String({ description: "register：控制面板标题（最多 60 个字符）。" })),
+      description: Type.Optional(Type.String({ description: "register：面板说明（最多 300 个字符）。" })),
+      buttons: Type.Optional(
+        Type.Array(Type.Object({ id: Type.String(), label: Type.String() }), {
+          description: "register：触发按钮列表，最多 12 个；id 对应脚本模板 handlers 中的函数名，label 为按钮文字。",
+          maxItems: 12,
+        }),
+      ),
     }),
     async execute(_id, params) {
       const c = selection();
@@ -2238,7 +2866,18 @@ export function register(
             await flow.injectScript(c.id, {
               source: params.script,
               purpose: params.purpose,
-              waitMs: params.waitMs,
+            }),
+          );
+        }
+        if (action === "register") {
+          if (!params.id)
+            return toolText({ ok: false, error: "注册控制面板需要 id 参数（正在运行的脚本编号，如 p1）。" });
+          return toolText(
+            await flow.registerPanel(c.id, {
+              scriptId: params.id,
+              title: params.title,
+              description: params.description,
+              buttons: params.buttons,
             }),
           );
         }
