@@ -26,6 +26,8 @@ let lastRun = null;
 let formError = "";
 let renderedLogCount = -1;
 let renderedTail = null;
+let renderedResultHtml = null;
+let renderedMessageHtml = null;
 
 function fmtTime(value) {
   if (!value) return "—";
@@ -95,11 +97,15 @@ function showFatal(message) {
   menuSig = "";
   renderedLogCount = -1;
   renderedTail = null;
+  renderedResultHtml = null;
+  renderedMessageHtml = null;
   const main = $("#main");
   if (main) main.innerHTML = `<section class="card hero"><p class="bad">${esc(message)}</p></section>`;
 }
 
 function buildShell(script, panel) {
+  renderedResultHtml = null;
+  renderedMessageHtml = null;
   const events = eventsOf();
   $("#main").innerHTML = `
     <div class="banner warn" id="panel-banner" hidden></div>
@@ -298,27 +304,25 @@ function settleRun() {
 function renderResult() {
   const body = $("#result-body");
   if (!body) return;
+  let html;
   if (!lastRun) {
     const latest = findLatestPanelResult(eventsOf(), 0, "");
-    body.innerHTML = latest
+    html = latest
       ? renderPanelResult(latest, null)
       : '<p class="result-empty">在左侧菜单选择操作并点击「执行」，返回结果会显示在这里。</p>';
-    return;
+  } else if (lastRun.phase === "sending") {
+    html = `<div class="result-pending"><span class="spinner"></span>正在执行操作「${esc(lastRun.label)}」…</div>`;
+  } else if (lastRun.phase === "error") {
+    html = `<div class="result-head"><b>${esc(lastRun.label)}</b><code>${esc(lastRun.action)}</code><span class="badge fail">失败</span></div><pre class="result-error">${esc(lastRun.error || "操作失败")}</pre>`;
+  } else {
+    const found = currentRunResult();
+    html = found
+      ? renderPanelResult(found, lastRun)
+      : `<div class="result-pending"><span class="spinner"></span>已下发操作「${esc(lastRun.label)}」，等待脚本返回结果…</div>`;
   }
-  if (lastRun.phase === "sending") {
-    body.innerHTML = `<div class="result-pending"><span class="spinner"></span>正在执行操作「${esc(lastRun.label)}」…</div>`;
-    return;
-  }
-  if (lastRun.phase === "error") {
-    body.innerHTML = `<div class="result-head"><b>${esc(lastRun.label)}</b><code>${esc(lastRun.action)}</code><span class="badge fail">失败</span></div><pre class="result-error">${esc(lastRun.error || "操作失败")}</pre>`;
-    return;
-  }
-  const found = currentRunResult();
-  if (!found) {
-    body.innerHTML = `<div class="result-pending"><span class="spinner"></span>已下发操作「${esc(lastRun.label)}」，等待脚本返回结果…</div>`;
-    return;
-  }
-  body.innerHTML = renderPanelResult(found, lastRun);
+  if (html === renderedResultHtml) return;
+  renderedResultHtml = html;
+  body.innerHTML = html;
 }
 
 function renderMessage() {
@@ -327,13 +331,17 @@ function renderMessage() {
   if (!body) return;
   const events = eventsOf();
   const e = events.at(-1);
+  let html;
   if (!e) {
     if (sub) sub.textContent = "";
-    body.innerHTML = '<p class="message-empty">尚未收到脚本消息。脚本通过 send() 回传的内容会显示在这里。</p>';
-    return;
+    html = '<p class="message-empty">尚未收到脚本消息。脚本通过 send() 回传的内容会显示在这里。</p>';
+  } else {
+    if (sub) sub.textContent = "最新 1 条";
+    html = `<div class="message-meta"><span class="badge ${e.type === "error" ? "fail" : ""}">${e.type === "error" ? "错误" : "send"}</span><span class="muted">#${esc(e.sample)} · ${esc(seconds(e.at))}s</span></div><pre class="message-content">${esc(pretty(e.data))}</pre>`;
   }
-  if (sub) sub.textContent = "最新 1 条";
-  body.innerHTML = `<div class="message-meta"><span class="badge ${e.type === "error" ? "fail" : ""}">${e.type === "error" ? "错误" : "send"}</span><span class="muted">#${esc(e.sample)} · ${esc(seconds(e.at))}s</span></div><pre class="message-content">${esc(pretty(e.data))}</pre>`;
+  if (html === renderedMessageHtml) return;
+  renderedMessageHtml = html;
+  body.innerHTML = html;
 }
 
 function logItemHtml(e) {
