@@ -14,6 +14,7 @@ const targetViews = {
   "inj-card": "frida",
   "scripts-card": "frida",
   "package-card": "frida",
+  "panels-card": "frida",
   "tests-card": "records",
   "testpage-card": "records",
   "report-card": "records",
@@ -142,11 +143,12 @@ const PACKAGE_WS_PROTOCOL = [
   "回复：{\"type\":\"reply\",\"id\":\"1\",\"ok\":true,\"result\":...} 或 {\"ok\":false,\"error\":\"...\"}",
   "事件：{\"type\":\"event\",\"seq\":1,\"time\":...,\"pid\":...,\"tid\":...,\"hook\":\"...\",\"script\":\"...\",\"phase\":\"enter\",\"data\":{...}}",
 ].join("\n");
+const isPackableScript = (v) => !!v?.panel && Array.isArray(v.panel.buttons) && v.panel.buttons.length > 0;
 function reconcileScripts(scripts) {
-  const ids = new Set(scripts.map((v) => v.id));
-  for (const id of [...selectedScripts]) if (!ids.has(id)) selectedScripts.delete(id);
-  for (const v of scripts) if (!knownScriptIds.has(v.id)) selectedScripts.add(v.id);
-  knownScriptIds = ids;
+  const packable = new Set(scripts.filter(isPackableScript).map((v) => v.id));
+  for (const id of [...selectedScripts]) if (!packable.has(id)) selectedScripts.delete(id);
+  for (const id of packable) if (!knownScriptIds.has(id)) selectedScripts.add(id);
+  knownScriptIds = packable;
 }
 // 待发送的图片附件：{ name, mime, data(base64), preview(data URL) }。
 let attachments = [];
@@ -427,7 +429,7 @@ function refreshFridaPreservingScroll() {
   if (body) body.scrollTop = offset;
 }
 function selectedScriptIds() {
-  return (c?.injections?.scripts ?? []).filter((v) => selectedScripts.has(v.id)).map((v) => v.id);
+  return (c?.injections?.scripts ?? []).filter((v) => selectedScripts.has(v.id) && isPackableScript(v)).map((v) => v.id);
 }
 function updatePackageCard() {
   const el = $("#package-card");
@@ -648,63 +650,72 @@ function panelLogs(scriptId, events) {
     )
     .join("");
 }
-// 「Frida 注入」视图的控制面板：AI 按模板编写脚本、注入测试后注册；实时显示该脚本的日志并提供触发按钮。
+// 「Frida 注入」视图的控制面板列表：只列出已注册控制面板脚本；显示脚本信息与源码，点击在 Electron 独立窗口中打开控制面板。
 function panels() {
-  // 最新注册的面板排在最上面；停止的旧面板仍保留日志可查。
   const scripts = (c?.injections?.scripts ?? [])
     .filter((s) => s.panel)
     .sort((a, b) => String(b.panel.registeredAt || "").localeCompare(String(a.panel.registeredAt || "")));
   if (!scripts.length) return "";
-  const events = c.injections?.events ?? [];
-  return scripts
+  return `<section class="card panel-card" id="panels-card"><div class="card-head">${icon("spark")}<h2>控制面板</h2><span class="count">${scripts.length}</span><span class="spacer"></span><small class="record-mode">点击打开独立窗口</small></div>
+  <div class="text"><p>控制面板脚本支持双向通信：在独立窗口中左侧菜单选择操作，中间查看描述、填写输入并执行、查看返回结果，右侧查看收到的消息内容与滚动日志。只有已注册且带触发按钮的控制面板脚本才能转为 MinHook DLL。</p></div>
+  <div class="panel-list">${scripts
     .map((s) => {
       const p = s.panel;
-      const running = live() && !s.removedAt;
-      const status = s.error ? "失败：" + s.error : running ? "运行中" : s.removedAt ? "已停止" : "未运行";
-      return `<section class="card panel-card" id="panel-${esc(s.id)}"><div class="card-head">${icon("spark")}<h2>${esc(p.title)}</h2>${running ? '<span class="badge panel-live">运行中</span>' : '<span class="badge">已停止</span>'}<span class="spacer"></span><small class="record-mode">控制面板 · 脚本 ${esc(s.id)} · 注入 #${s.sample}</small></div>
-        ${p.description ? `<div class="text"><p>${esc(p.description)}</p></div>` : ""}
-        ${
-          p.buttons?.length
-            ? `<div class="panel-actions">${p.buttons
-                .map(
-                  (b) =>
-                    `<button class="${running ? "primary" : "outline"}" type="button" data-act="panel-trigger" data-script="${esc(s.id)}" data-action="${esc(b.id)}" ${running ? "" : "disabled"} title="${running ? "在目标进程中触发 " + esc(b.id) : "脚本未在运行：重新打开 Frida、重新注入并注册后才能触发"}">${icon("play")}${esc(b.label)}</button>`,
-                )
-                .join("")}</div>`
-            : '<div class="text"><p class="muted">该面板没有触发按钮。</p></div>'
-        }
-        <div class="panel-logs" data-script="${esc(s.id)}">${panelLogs(s.id, events)}</div>
-        ${!running && s.removedAt && !s.error ? '<div class="text"><p class="muted">脚本已停止（观测结束或连接重连），日志已保留；需要时重新注入并注册。</p></div>' : ""}
-      </section>`;
+      const running = live() && !s.removedAt && !s.error;
+      const bidir = isPackableScript(s);
+      const status = s.error ? "失败" : running ? "运行中" : s.removedAt ? "已停止" : "未运行";
+      return `<div class="panel-item ${running ? "running" : ""}" id="panel-${esc(s.id)}">
+      <button class="panel-open-btn" type="button" data-act="open-panel-page" data-script="${esc(s.id)}" title="在独立窗口中打开控制面板">
+        <span class="panel-open-main">
+          <span class="panel-open-title">${icon("spark")}<strong>${esc(p.title)}</strong></span>
+          <span class="panel-open-badges"><span class="badge ${running ? "panel-live" : ""}">${esc(status)}</span><span class="badge ${bidir ? "panel-live" : ""}">${bidir ? "双向通信 · " + p.buttons.length + " 个操作" : "仅日志"}</span></span>
+          <span class="panel-open-meta"><code>${esc(s.id)}</code> · 注入 #${s.sample} · 回传 ${s.events} 条 · 点击打开独立窗口</span>
+        </span>
+        <span class="panel-open-arrow">${icon("right")}</span>
+      </button>
+      <div class="panel-item-body">
+        <div class="script-purpose">${esc(s.purpose || "（未填写用途说明）")}</div>
+        ${p.description ? `<div class="panel-item-desc">${esc(p.description)}</div>` : ""}
+        <details class="script-source"><summary>查看脚本 · ${(s.source || "").length} 字符</summary><pre><code>${esc(s.source || "")}</code></pre></details>
+      </div>
+    </div>`;
     })
-    .join("");
+    .join("")}</div></section>`;
 }
 function scriptStatus(s) {
   if (s.error) return "失败：" + s.error;
   if (s.removedAt) return "已停止";
   return live() ? "运行中" : "未运行";
 }
-// 「Frida 注入」视图的脚本列表：显示每个脚本的用途与源码，并勾选要打包为 MinHook DLL 的脚本。
+// 「Frida 注入」视图的脚本列表：显示每个脚本的用途与源码；只有已注册双向控制面板的脚本可勾选转为 MinHook。
 function scriptsCard() {
   const inj = c?.injections;
   if (!inj || (!inj.scripts?.length && !inj.events?.length)) return "";
   const scripts = inj.scripts || [];
   const panelIds = new Set(scripts.filter((s) => s.panel).map((s) => s.id));
   const events = (inj.events || []).filter((e) => !panelIds.has(e.script));
-  const picked = scripts.filter((s) => selectedScripts.has(s.id)).length;
-  return `<section class="card inj-card" id="scripts-card"><div class="card-head">${icon("spark")}<h2>注入脚本</h2><span class="count">${scripts.length}</span><span class="spacer"></span><small class="record-mode">已选 ${picked} 个可打包</small></div>
-    <div class="text"><p>${live() ? "Frida 运行中，注入已自动开启：主聊天或「注入助手」可以让 AI 编写 Frida 注入脚本并注入当前进程，日志通过流式通道实时回传，不限制条数或长度。勾选下方脚本后可在「MinHook 打包会话」中转换为带 WebSocket 服务的 DLL。" : "观测已结束，注入脚本已停止，以下为已回传的数据；仍可在「注入助手」中查看和选择脚本进行 MinHook 打包。"}</p></div>
+  const packableCount = scripts.filter(isPackableScript).length;
+  const picked = selectedScriptIds().length;
+  return `<section class="card inj-card" id="scripts-card"><div class="card-head">${icon("spark")}<h2>注入脚本</h2><span class="count">${scripts.length}</span><span class="spacer"></span><small class="record-mode">${packableCount} 个可转 MinHook · 已选 ${picked}</small></div>
+    <div class="text"><p>${live() ? "Frida 运行中，注入已自动开启：主聊天或「注入助手」可以让 AI 编写 Frida 注入脚本并注入当前进程，日志通过流式通道实时回传，不限制条数或长度。" : "观测已结束，注入脚本已停止，以下为已回传的数据；仍可在「注入助手」中查看脚本控制面板。"}只有已注册控制面板且能双向通信（带触发按钮的 handlers）的脚本才需要转为 MinHook；普通探针脚本不转换。</p></div>
     ${
       scripts.length
-        ? `<div class="scripts-head-actions"><button class="outline" type="button" data-act="select-all-scripts">全选</button><button class="outline" type="button" data-act="select-none-scripts">清空选择</button><span class="muted">展开可查看用途与脚本源码</span></div>
+        ? `<div class="scripts-head-actions"><button class="outline" type="button" data-act="select-all-scripts">全选可转换</button><button class="outline" type="button" data-act="select-none-scripts">清空选择</button><span class="muted">展开可查看用途与脚本源码；仅双向控制面板脚本可勾选</span></div>
     <div class="script-list">${scripts
       .map((s) => {
         const on = selectedScripts.has(s.id);
-        return `<div class="script-item ${on ? "on" : ""}">
-          <input type="checkbox" data-script-select="${esc(s.id)}" ${on ? "checked" : ""} aria-label="选择脚本 ${esc(s.id)} 用于打包">
+        const packable = isPackableScript(s);
+        const badge = packable
+          ? `<span class="badge panel-live">双向控制面板 · ${s.panel.buttons.length} 个操作</span>`
+          : s.panel
+            ? '<span class="badge">控制面板无按钮 · 不可转换</span>'
+            : '<span class="badge">普通脚本 · 不转换</span>';
+        return `<div class="script-item ${on ? "on" : ""} ${packable ? "" : "not-packable"}">
+          <input type="checkbox" data-script-select="${esc(s.id)}" ${on ? "checked" : ""} ${packable ? "" : "disabled"} aria-label="选择脚本 ${esc(s.id)} 用于 MinHook 打包">
           <div class="script-main">
-            <div class="script-head"><code>${esc(s.id)}</code><span class="badge">${esc(scriptStatus(s))}</span><span class="muted">注入 #${s.sample} · 回传 ${s.events} 条</span>${s.panel ? `<span class="badge panel-live">控制面板 · ${esc(s.panel.title)}</span>` : ""}</div>
+            <div class="script-head"><code>${esc(s.id)}</code><span class="badge">${esc(scriptStatus(s))}</span>${badge}<span class="muted">注入 #${s.sample} · 回传 ${s.events} 条</span></div>
             <div class="script-purpose">${esc(s.purpose || "（脚本没有填写用途说明）")}</div>
+            <div class="muted script-hint">${packable ? "已注册双向控制面板：将转换为 MinHook 钩子/动作，并可通过 WebSocket 触发操作、接收事件。" : "未注册带触发按钮的控制面板：只保留为 Frida 注入脚本，不转换为 MinHook。"}</div>
             <details class="script-source"><summary>查看脚本源码 · ${(s.source || "").length} 字符</summary><pre><code>${esc(s.source || "")}</code></pre></details>
           </div>
         </div>`;
@@ -718,7 +729,7 @@ function scriptsCard() {
             .map((e) => `<tr><td>${esc(e.script)}</td><td>#${e.sample}</td><td><code>${esc(e.data)}</code></td></tr>`)
             .join("")}</tbody></table></div>`
         : panelIds.size
-          ? '<div class="text"><p class="muted">控制面板脚本的日志显示在上方控制面板中。</p></div>'
+          ? '<div class="text"><p class="muted">控制面板脚本的日志请在独立控制面板窗口中查看（点击上方控制面板条目打开）。</p></div>'
           : scripts.length
             ? '<div class="text"><p>尚未收到脚本回传的数据。</p></div>'
             : ""
@@ -727,26 +738,28 @@ function scriptsCard() {
 function packagingStatusText(p) {
   return { preparing: "准备中", converting: "注入助手转换脚本中", building: "编译 MinHook DLL 中", ready: "打包完成", failed: "打包失败" }[p.status] || p.status;
 }
-// MinHook 打包会话：把选中的 Frida 脚本交给注入助手转换成原生钩子并编译为带 WebSocket 服务的 DLL。
+// MinHook 打包会话：只把选中的双向控制面板脚本交给注入助手转换并编译为带 WebSocket 服务的 DLL。
 function packageCard() {
   const p = c?.packaging;
   const scripts = c?.injections?.scripts ?? [];
   if (!p && !scripts.length) return "";
-  const selected = scripts.filter((s) => selectedScripts.has(s.id));
+  const packable = scripts.filter(isPackableScript);
+  const selected = scripts.filter((s) => selectedScripts.has(s.id) && isPackableScript(s));
   const running = !!p && ["preparing", "converting", "building"].includes(p.status);
   const archOk = ["x64", "x86"].includes(c?.sample?.arch);
   const port = p?.port ?? packagePort;
   const logs = p?.logs ?? [];
   return `<section class="card package-card" id="package-card"><div class="card-head">${icon("binary")}<h2>MinHook 打包会话</h2>${p ? `<span class="badge pkg-${esc(p.status)}">${esc(packagingStatusText(p))}</span>` : ""}<span class="spacer"></span><small class="record-mode">${esc(c?.sample?.arch || "")} · 端口 ${esc(String(port))}</small></div>
-  <div class="text"><p>把选中的 Frida 注入脚本由注入助手转换为 MinHook 原生钩子并编译为 <code>TracePiHooks.dll</code>；DLL 内置 WebSocket 服务（仅监听 127.0.0.1），外部客户端可发送命令管理或触发钩子，钩子数据会以事件消息推送出来。</p>
-  ${!archOk ? `<p class="bad">当前样本架构 ${esc(c?.sample?.arch || "未知")} 不受支持：MinHook 打包仅支持 x64 / x86（ARM64 不支持）。</p>` : ""}</div>
+  <div class="text"><p>只转换选中的双向控制面板脚本（左侧操作按钮 + 日志/事件回传）：由注入助手转换为 MinHook 原生钩子与动作并编译为 <code>TracePiHooks.dll</code>；DLL 内置 WebSocket 服务（仅监听 127.0.0.1），外部客户端可发送命令管理或触发动作，钩子数据会以事件消息推送出来。</p>
+  ${!archOk ? `<p class="bad">当前样本架构 ${esc(c?.sample?.arch || "未知")} 不受支持：MinHook 打包仅支持 x64 / x86（ARM64 不支持）。</p>` : ""}
+  ${!packable.length ? '<p class="muted">当前没有可转换的控制面板脚本：需要先注册带触发按钮的双向控制面板。</p>' : ""}</div>
   <div class="package-form">
     <label class="port-field">WebSocket 端口 <input id="package-port" type="number" min="1024" max="65535" value="${esc(String(port))}" ${running ? "disabled" : ""}></label>
-    <span class="muted">已选 ${selected.length} / ${scripts.length} 个脚本</span>
+    <span class="muted">已选 ${selected.length} / ${packable.length} 个控制面板脚本</span>
     <span class="spacer"></span>
-    <button class="primary" type="button" data-act="package-start" ${running || !selected.length || !archOk || !c?.injections?.scripts?.length ? "disabled" : ""}>${icon("play")}${running ? "打包中…" : p ? "重新开启打包会话" : "开启打包会话"}</button>
+    <button class="primary" type="button" data-act="package-start" ${running || !selected.length || !archOk ? "disabled" : ""}>${icon("play")}${running ? "打包中…" : p ? "重新开启打包会话" : "开启打包会话"}</button>
   </div>
-  <div class="selected-summary">${selected.length ? selected.map((s) => `<span class="chip" title="${esc(s.purpose || "")}"><code>${esc(s.id)}</code>${esc((s.purpose || "未填写用途").slice(0, 60))}</span>`).join("") : `<span class="muted">请在上方「注入脚本」列表中勾选至少一个脚本。</span>`}</div>
+  <div class="selected-summary">${selected.length ? selected.map((s) => `<span class="chip" title="${esc(s.purpose || "")}"><code>${esc(s.id)}</code>${esc((s.purpose || "未填写用途").slice(0, 60))}</span>`).join("") : `<span class="muted">${packable.length ? "请在上方「注入脚本」列表中勾选至少一个双向控制面板脚本。" : "注册带按钮的控制面板后，在此选择脚本并开启打包会话。"}</span>`}</div>
   ${
     p
       ? `<div class="package-status">
@@ -1108,7 +1121,7 @@ function injectIntro() {
     <button class="primary" data-act="new">${icon("file")}选择程序</button></div><div id="chat"></div>`;
   const p = c.packaging;
   return `<div class="summary"><div class="intro">${icon("spark")}注入助手</div>
-    <p>负责编写和测试 Frida 注入脚本、注册控制面板，以及把选中的脚本转换为 MinHook 原生钩子并编译为带 WebSocket 服务的 DLL。</p>
+    <p>负责编写和测试 Frida 注入脚本、注册控制面板，以及把选中的双向控制面板脚本转换为 MinHook 原生钩子并编译为带 WebSocket 服务的 DLL。</p>
     <div class="note">${live() ? "Frida 正在运行，可直接让注入助手编写并注入脚本；在右侧「Frida 注入」视图可查看每个脚本的用途并勾选脚本开启打包会话。" : c.injections?.scripts?.length ? "已有注入脚本可在右侧「Frida 注入」视图查看用途、源码并选择打包；重新打开 Frida 后可继续注入测试。" : "先打开聊天框下方的「Frida」开关启动观测，再让注入助手编写脚本注入调试。"}${p ? " 当前打包状态：" + esc(packagingStatusText(p)) + "。" : ""}</div></div><div id="chat"></div>`;
 }
 function intro() {
@@ -1125,7 +1138,7 @@ function intro() {
     : `样本为 <strong>${esc(s.arch)} ${esc(s.format)}</strong> ${s.kind === "dll" ? "DLL" : "程序"}，包含 <strong>${s.sections.length}</strong> 个区段${s.exports?.length ? `，导出 <strong>${s.exportTotal ?? s.exports.length}</strong> 个符号` : ""}，从 <strong>${s.importTotal}</strong> 个库导入了 <strong>${s.importCount}</strong> 个符号。`;
   const hint = pendingReport()
     ? live()
-      ? "在聊天里描述操作和结果；Frida 运行中注入已自动开启，可让 AI 编写 Frida 注入脚本并注册到右侧「Frida 注入」视图的控制面板（实时日志与触发按钮）。"
+      ? "在聊天里描述操作和结果；Frida 运行中注入已自动开启，可让 AI 编写 Frida 注入脚本并注册控制面板。右侧「控制面板」列出已注册脚本，点击后在独立窗口操作：左侧菜单选择操作，中间是描述、输入与返回结果，右侧是收到的消息与滚动日志。"
       : "在聊天里描述操作和结果，功能文档与调用表会随对话更新。"
     : c.phase === "failed"
       ? "尚未生成报告，请检查错误信息。"
@@ -1831,7 +1844,7 @@ document.addEventListener("click", async (e) => {
   }
   if (a === "select-all-scripts" || a === "select-none-scripts") {
     const scripts = c?.injections?.scripts ?? [];
-    selectedScripts = new Set(a === "select-all-scripts" ? scripts.map((v) => v.id) : []);
+    selectedScripts = new Set(a === "select-all-scripts" ? scripts.filter(isPackableScript).map((v) => v.id) : []);
     refreshFridaPreservingScroll();
     return;
   }
@@ -1843,7 +1856,7 @@ document.addEventListener("click", async (e) => {
     }
     const scripts = selectedScriptIds();
     if (!scripts.length) {
-      toast("请先在上方「注入脚本」中勾选至少一个脚本。");
+      toast("请先在上方「注入脚本」中勾选至少一个双向控制面板脚本。");
       return;
     }
     const port = Number($("#package-port")?.value ?? packagePort);
@@ -1982,6 +1995,36 @@ document.addEventListener("click", async (e) => {
         throw err;
       }
     });
+    return;
+  }
+  if (a === "open-panel-page") {
+    if (!c) return;
+    const sid = b.dataset.script;
+    let res;
+    try {
+      res = await api("panel-window", { id: c.id, script: sid });
+    } catch (err) {
+      toast(err.message);
+      return;
+    }
+    if (res.opened) {
+      toast(res.mode === "electron" ? "已在独立窗口中打开控制面板。" : "已打开控制面板窗口。");
+      return;
+    }
+    const win = window.open("about:blank", "_blank");
+    if (win) {
+      try {
+        win.opener = null;
+      } catch {}
+      win.location.href = res.url;
+    } else {
+      try {
+        await navigator.clipboard.writeText(res.url);
+        toast("浏览器阻止了新窗口，控制面板地址已复制到剪贴板（含访问凭据，请勿外传）。");
+      } catch {
+        toast("浏览器阻止了新窗口，请允许弹窗后重试。");
+      }
+    }
     return;
   }
   if (a === "open-test-page") {
@@ -2134,10 +2177,10 @@ document.addEventListener("click", async (e) => {
   else if (a === "help")
     popup(
       "使用 TracePi",
-      `<p><strong>1　静态分析（静态研究优先）</strong><br>顶部「静态分析」按钮把右侧面板切换到静态分析视图；点击「新建分析」选择本机 EXE 或 DLL，样本大小不设限制。此阶段只读取文件。点击色块定位区段，展开导入库查看符号；「导出表」列出 DLL/EXE 的导出符号；「资源与同目录文件」列出嵌入资源（以 MZ/PE 头开头的会标记为疑似嵌入 DLL/EXE）、PE 末尾覆盖层，以及同目录的 DLL/EXE/资源文件，并与导入表、运行时模块对照，DLL/EXE 可点「分析」单独打开静态信息。连接模型后，可让 AI 通过 shell 运行 worker.py 的静态研究命令（peinfo/strings/functions/disasm/xrefs：PE/编译信息与 PDB、字符串搜索、函数列表、反汇编与交叉引用），并能以同目录伴随 DLL/EXE 为目标做同样的静态研究。工作流是先完成静态研究形成假设，再用 Frida 调试和验证运行时行为。DLL 不能直接运行，只支持静态分析。</p>
+      `<p><strong>1　静态分析（静态研究优先）</strong><br>顶部「静态分析」按钮把右侧面板切换到静态分析视图；点击「新建分析」选择本机 EXE 或 DLL，样本大小不设限制。此阶段只读取文件。点击色块定位区段，展开导入库查看符号；「导出表」列出 DLL/EXE 的导出符号；「资源与同目录文件」列出嵌入资源（以 MZ/PE 头开头的会标记为疑似嵌入 DLL/EXE）、PE 末尾覆盖层，以及同目录的 DLL/EXE/资源文件，并与导入表、运行时模块对照，DLL/EXE 可点「分析」单独打开静态信息。连接模型后，可让 AI 通过 shell 运行 worker.py 的静态研究命令（peinfo/strings/functions/disasm/xrefs：PE/编译信息与 PDB、字符串搜索、函数列表、反汇编与交叉引用），并能以同目录伴随 DLL/EXE 为目标做同样的静态研究。工作流是先完成静态研究形成假设，再用 Frida 调试和验证运行时行为。需要确认目标界面或操作后的界面变化时，AI 可通过 shell 运行 worker.py shot 截取目标进程窗口（PNG 保存到 cases/<任务 ID>/screenshots/）并用 read 查看截图（需支持图片输入的模型）。DLL 不能直接运行，只支持静态分析。</p>
   <p><strong>2　Frida 开关（调试与验证）</strong><br>聊天框下方的「Frida」开关用于启动和停止观测，是静态研究之后的调试验证手段：AI 会先静态定位候选函数、字符串和 API，再注入调试脚本核对。打开后核对程序路径并确认，即在本机直接运行程序并启动 Frida，无沙箱，仅运行可信且获授权的程序；再次关闭会停止观测并生成报告（默认保留程序运行）。若程序清单要求管理员权限（requireAdministrator），打开 Frida 开关时会弹出 UAC 请求以管理员身份重新启动 TracePi 并回到当前任务（也可关闭 TracePi 后右键「启动工作台.cmd」以管理员身份运行）。只要没有手动停止且目标程序仍在运行，观测会一直存在：会话意外断开或 TracePi 重启后会自动重新连接到同一进程继续观测。任务不会锁定：生成报告后重新打开「Frida」开关可再次确认运行并在同一任务里继续观察，停止时会按最新记录重新生成报告并更新测试结果。</p>
-  <p><strong>3　Frida 注入与控制面板</strong><br>顶部「Frida 注入」按钮把右侧面板切换到 Frida 注入视图，集中显示 Frida 动态观测、模块清单、注入脚本和控制面板。Frida 运行期间注入自动开启：连接模型后，主聊天可以直接编写 Frida 脚本并通过 frida_inject 注入当前进程，脚本用 send() 回传的数据会实时流式显示在该页面，不限制条数或长度。AI 可参照模板 templates/frida-panel.js 编写脚本，注入测试通过后把正在运行的脚本注册为控制面板：面板实时显示该脚本的日志，并提供触发按钮调用脚本里的处理函数，结果同样作为日志回传。模型编写的脚本会在目标进程内执行，请先核对脚本内容；脚本错误不影响观测，观测结束后只能查看已回传的数据。右侧脚本列表会显示每个脚本的用途、状态和源码，可勾选脚本用于 MinHook 打包。</p>
-  <p><strong>6　两个助手页签与 MinHook 打包</strong><br>页面上方是「分析助手」与「注入助手」两个助手页签，各自保存独立的对话历史：分析助手负责静态研究、Frida 调试验证、功能观察和报告；注入助手负责编写/注入 Frida 脚本、注册控制面板，以及处理 MinHook 打包会话。在右侧「Frida 注入」视图勾选一个或多个脚本并点击「开启打包会话」，注入助手会把选中的 Frida 脚本转换为 MinHook 原生钩子源码 hooks.gen.cpp，并编译为 <code>TracePiHooks.dll</code>（需要项目 .venv 中的 ziglang；仅支持 x64 / x86 样本）。DLL 内置 WebSocket 服务（默认端口 17654，仅监听 127.0.0.1），加载到目标进程后自动启动，外部客户端可发送 JSON 命令（list/enable/disable/action/events/ping）管理或触发钩子，钩子数据会以 event 消息推送，并支持 events 命令补读最多 512 条环形缓存。打包失败时可点「重新编译」，或点「让注入助手修复」切换到注入助手让它读取源码与编译日志排查。</p>
+  <p><strong>3　Frida 注入与控制面板</strong><br>顶部「Frida 注入」按钮把右侧面板切换到 Frida 注入视图，集中显示 Frida 动态观测、模块清单、注入脚本和控制面板。Frida 运行期间注入自动开启：连接模型后，主聊天可以直接编写 Frida 脚本并通过 frida_inject 注入当前进程，脚本用 send() 回传的数据会实时流式显示在该页面，不限制条数或长度。AI 可参照模板 templates/frida-panel.js 编写脚本，注入测试通过后把正在运行的脚本注册为控制面板。右侧「控制面板」卡片列出已注册的控制面板脚本（标题、状态、用途与可展开的脚本源码），点击条目会用 Electron 独立窗口打开该控制面板：窗口左侧是菜单（选择操作），中间上方显示所选操作的描述，操作声明了 input 时会显示输入框和「执行」按钮，中间下方显示最近一次操作的返回结果；最右侧上方是最新收到的消息内容，下方是滚动日志（send() 回传，不限制条数或长度）。模型编写的脚本会在目标进程内执行，请先核对脚本内容；脚本错误不影响观测，观测结束后只能查看脚本与历史日志。右侧「注入脚本」列表会显示每个脚本的用途、状态和源码，但只有已注册且带触发按钮的双向控制面板脚本可勾选并转为 MinHook，普通探针脚本不会转换。</p>
+  <p><strong>6　两个助手页签与 MinHook 打包</strong><br>页面上方是「分析助手」与「注入助手」两个助手页签，各自保存独立的对话历史：分析助手负责静态研究、Frida 调试验证、功能观察和报告；注入助手负责编写/注入 Frida 脚本、注册控制面板，以及处理 MinHook 打包会话。在右侧「Frida 注入」视图勾选一个或多个双向控制面板脚本（已注册带触发按钮的控制面板；普通脚本不可勾选）并点击「开启打包会话」，注入助手会把选中的控制面板脚本转换为 MinHook 原生钩子与动作源码 hooks.gen.cpp，并编译为 <code>TracePiHooks.dll</code>（需要项目 .venv 中的 ziglang；仅支持 x64 / x86 样本）。外部可通过 WebSocket 的 action 命令触发原控制面板按钮对应的动作，并通过事件接收原日志数据。DLL 内置 WebSocket 服务（默认端口 17654，仅监听 127.0.0.1），加载到目标进程后自动启动，外部客户端可发送 JSON 命令（list/enable/disable/action/events/ping）管理或触发钩子，钩子数据会以 event 消息推送，并支持 events 命令补读最多 512 条环形缓存。打包失败时可点「重新编译」，或点「让注入助手修复」切换到注入助手让它读取源码与编译日志排查。</p>
   <p><strong>4　持续功能观察</strong><br>Frida 观测中，在聊天里说出想研究的功能，例如“我要分析导出 PDF 功能”。工作台立即取新快照作为基线，之后后台持续采样并把相邻快照的模块差异写入功能观察表（时间相关，待验证，不等于函数调用）。说“重点看打印相关的变化”可生成新版筛选规则，“再测一次导出 PDF”归档新一轮，“现在分析打印功能”切换目标，“这项操作完成了”结束当前时段并保留 Frida 会话。周期约 2 秒，与页面是否打开无关。</p>
   <p><strong>5　测试与 DLL、测试页面</strong><br>在右侧面板生成观测报告后，从同一份记录生成测试用例（AI 提案或本地默认），结果分为通过、有差异、证据不足；还可把固定的比较规则编译为托管类库 TracePiChecks.dll 与独立测试程序并打开只读独立测试页，支持模块搜索与“仅看变化”筛选。重新观测并停止后，测试结果会按最新记录自动更新。</p>
   <p><strong>逆向报告</strong><br>停止观测后保存到项目 cases 目录，可预览或导出 Markdown，报告会附上功能观察、注入采集与测试结果。</p><p>在中间连续提问；顶部按钮切换右侧面板的三个视图：「静态分析」（区段、导入表、文件信息、导出表、资源与同目录文件、静态研究说明）、「Frida 注入」（动态观测、注入日志与控制面板）、「记录与报告」（功能文档与调用记录、测试和报告）。对话回复与思考过程用 Markdown 渲染，思考内容默认折叠可展开；输入框可点击图片按钮或粘贴截图（每条最多 4 张），图片随问题发送给支持图片输入的模型，并保存在任务目录供以后查看。试试“先静态研究入口函数”“搜索字符串并找到引用函数”“查看依赖摘要”“继续验证”“下载报告”；在注入助手页签可让它编写 Frida 脚本、注册控制面板或修复打包错误。模型设置支持 OpenAI 和 Anthropic 接口，分析助手未连接时使用本地规则，注入助手需要连接模型。</p>`,

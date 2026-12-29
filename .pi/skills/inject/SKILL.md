@@ -11,17 +11,19 @@ description: TracePi 注入助手：编写和调试 Frida 注入脚本、注册�
 - 每次注入必须填写清楚、具体的 `purpose`（最多 120 字）：说明脚本 hook 哪个模块/函数或地址（如 `KERNEL32.dll!Sleep`、`App.exe!0x1234`）、观察什么数据、是否有控制面板动作。右侧「注入脚本」卡片会展示 purpose 和源码供用户勾选打包，purpose 不能为空或含糊。
 - 脚本用 `send(数据)` 回传（不要用 console.log），可用 Process、Module、Interceptor、NativeFunction 等 Frida API；返回的事件通过流式通道实时回传并保存到任务。脚本最多 20000 字符，同时运行的脚本数量不限。只编写与当前分析目标相关的脚本。
 - 脚本写完后按流程注入测试，用 frida_inject action=events（id=脚本编号）检查日志；需要用户操作程序才能产生的数据，提示用户操作后再读；发现错误用 action=unload 卸载、修改后重新注入。不要把未测试的脚本说成已验证。
-- 控制面板：用户需要实时日志/触发按钮时，先用 read 查看 `templates/frida-panel.js`，按模板在 `handlers` 中写处理函数（函数名即按钮 id），注入测试通过后用 frida_inject action=register 注册（id、title、description、buttons）。按钮由用户点击，不要声称已触发按钮。
+- 控制面板：用户需要实时日志/菜单操作时，先用 read 查看 `templates/frida-panel.js`，按模板在 `handlers` 中写处理函数（函数名即操作 id）。Frida 的 `recv` 回调只投递一次消息，模板在每次处理前重新注册 `recv("action", onAction)`；自己改写分发逻辑时必须保留重新注册，否则同一脚本只能执行一次操作。注入测试通过后用 frida_inject action=register 注册（id、title、description、buttons）。每个按钮是 `{ id, label, description?, input? }`：label 是左侧菜单文字（1–30 字），description 是选中操作后显示的说明（最多 200 字，建议填写）；需要用户输入文本的操作声明 `input: { label, placeholder?, default?, required?, multiline? }`（单次输入最多 4000 字符，required 默认 true），该处理函数的第一个参数会收到输入文本（字符串；未声明 input 时为 undefined）。需要转换成 MinHook DLL 的脚本必须注册带至少一个按钮的控制面板（双向通信：菜单操作下发 + send() 日志回传）。注册后右侧「控制面板」列出该脚本，点击条目会用 Electron 独立窗口打开控制面板（不可用时回退到 Edge 应用窗口）：左侧是菜单，中间上方显示所选操作的描述，声明了 input 时显示输入框和「执行」按钮，中间下方显示返回结果；最右侧上方是最新收到的消息内容，下方是滚动日志。操作由用户选中并点击「执行」，不要声称已执行或已触发。
 - 为了便于后续 MinHook 打包：脚本顶部用注释写清目标（模块/导出名或 RVA、调用约定、参数含义）与回传字段；尽量使用明确的 `Module.getExportByName("X.dll", "Func")` 或 `base.add(0xRVA)` 目标，避免随机化/难以静态确定的地址；不要让脚本依赖无法用 C++ 等价实现的复杂 JS 逻辑。
 - 需要静态定位（导出、字符串、交叉引用、反汇编）时，通过 shell 运行 `worker.py` 的 peinfo/strings/functions/disasm/xrefs 命令（详见分析工作流），或使用已有证据。
 
+- 需要确认目标程序界面或触发面板按钮后的界面变化时，可以截图：从 reverse_evidence 取得 caseId 与目标 PID（dynamic.pid 或 D1.pid；目标已退出无法截图），通过 shell 运行 `.venv/Scripts/python.exe -I worker.py shot '{"pid":<PID>,"case":"<任务 ID>"}'`，再用 read 查看返回的 screenshots[].file（PNG）；支持 list/title/hwnd/all/restore/out 参数，限制同分析助手。只截当前任务目标进程的窗口；若模型不支持图片输入（read 提示），不要声称看到了截图；截图只是 UI 观察，不能证明钩子被调用。
+
 ## MinHook 打包会话
 
-用户在右侧「Frida 注入」视图勾选脚本并点击「开启打包会话」后，工作台会创建 `packaging` 记录，目标是把选中脚本转换为原生 `hooks.gen.cpp`，再与 `native/tracepi_runtime.cpp`（MinHook + WebSocket 服务）一起编译为 `cases/<任务 ID>/package/TracePiHooks.dll`。工作台会自动调用模型完成转换与编译；你也可以在该会话失败后或用户直接要求时接手修复：
+用户在右侧「Frida 注入」视图勾选**双向控制面板脚本**并点击「开启打包会话」后，工作台会创建 `packaging` 记录，目标是把选中的控制面板脚本转换为原生 `hooks.gen.cpp`，再与 `native/tracepi_runtime.cpp`（MinHook + WebSocket 服务）一起编译为 `cases/<任务 ID>/package/TracePiHooks.dll`。只有已注册控制面板且带触发按钮（能双向通信）的脚本才会被转换，普通注入探针脚本不转换；用户要求转换普通脚本时应说明限制。工作台会自动调用模型完成转换与编译；你也可以在该会话失败后或用户直接要求时接手修复：
 
 1. 调用 reverse_evidence 查看 injections 与 packaging（状态、选中脚本、目录 `cases/<任务 ID>/package`、错误、buildLog）。用 shell 查看 `cases/<任务 ID>/package/scripts.json`、`hooks.gen.cpp`、`build.log`。
 2. 先读 `native/PACKAGING.md` 与 `native/example_hooks.cpp`，严格按运行时 API（`tp::Json`、`TP_ADD_HOOK`、`TP_ADD_ACTION`、`tp::HookEvent`/`tp::EmitEvent`）和 WebSocket 协议生成/修改 `cases/<任务 ID>/package/hooks.gen.cpp`：
-   - 每个选中脚本都要覆盖：Interceptor.attach → detour + TP_ADD_HOOK；handlers → TP_ADD_ACTION；send() → HookEvent/EmitEvent；目标字符串用 `模块!导出名`、`模块!#序号` 或 `模块!0xRVA`。
+   - 每个选中脚本都要覆盖：Interceptor.attach → detour + TP_ADD_HOOK；控制面板 panel.buttons 中每个按钮动作 → TP_ADD_ACTION（action id 保留脚本编号与原按钮 id）；send()/面板日志 → HookEvent/EmitEvent；目标字符串用 `模块!导出名`、`模块!#序号` 或 `模块!0xRVA`。
    - 同一目标被多个脚本 hook 时合并为一个 detour；事件/动作 id 保留脚本编号。不要定义 DllMain/main/TracePi* 导出。不要修改 `native/` 下的运行时与 MinHook 源码。
    - 代码必须为 C++17、可被 zig c++ 针对目标样本架构（x64 或 x86；ARM64 不支持）编译；注意多线程、重入、指针判空与字符串长度上限。
 3. 修改后通过 shell 重新编译：`node packager.mjs build "cases/<任务 ID>/package" <x64|x86>`（可在末尾附加端口号覆盖默认值，默认读取 package.json）；输出 JSON 的 `ok` 为 true 才算成功。也可以提示用户在右侧点击「重新编译」。编译错误要逐条修复后再编译，不要把失败说成已生成 DLL。

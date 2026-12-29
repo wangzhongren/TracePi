@@ -71,13 +71,23 @@ TP_ADD_ACTION("p1_status", "p1", "读取状态", StatusAction);
 `TP_ADD_ACTION(actionId, scriptId, label, handler)` 注册的动作可被 WebSocket 命令调用：
 
 ```json
-{"id":"req-1","cmd":"action","action":"p1_status","args":{"key":"value"}}
+{"id":"req-1","cmd":"action","action":"p1_status","args":{"input":"用户输入的文本"}}
 ```
 
 返回 `{"type":"reply","id":"req-1","ok":true,"result":<handler 返回值>}`。`handler` 签名是
 `tp::Json(const tp::Json& args)`，抛出的异常会被运行时捕获并作为错误回复。动作可能从任意
 客户端线程调用，访问共享状态时要加锁。Frida 脚本的 `handlers.<name>` 应转换为动作，通常
 动作 id 用 `<脚本编号>_<函数名>`（如 `p1_status`）。
+
+控制面板按钮在 Frida 脚本中声明 `input` 时，处理函数的第一个参数是用户输入的文本。对应的
+C++ 动作必须从 `args` 读取这段文本：兼容 `args` 直接是 JSON 字符串，以及 `args` 是带
+`input` 字段的对象（`{"input":"..."}`）两种调用方式：
+
+```cpp
+std::string input;
+if (args.isString()) input = args.asString();
+else if (const tp::Json* v = args.get("input"); v && v->isString()) input = v->asString();
+```
 
 ## `tp::Json` 常用方法
 
@@ -103,7 +113,7 @@ long long n = args.get("n") ? args.get("n")->asInt(0) : 0;
 | `Interceptor.attach(target, { onEnter(args){...}, onLeave(ret){...} })` | 对应函数签名的 detour + `TP_ADD_HOOK`，enter/leave 调用 `tp::HookEvent` |
 | `Module.getExportByName(dll, name)` / `Module.findBaseAddress` + `add(rva)` | `TP_ADD_HOOK` 的 target 字符串 |
 | `send(data)` | `tp::HookEvent` / `tp::EmitEvent` |
-| `recv("action", ...)` / 控制面板 `handlers` | `TP_ADD_ACTION` |
+| `recv("action", ...)` / 控制面板 `handlers.<name>(input)` | `TP_ADD_ACTION`；声明了 `input` 的按钮从 `args` 读取输入文本（字符串或 `args.input`） |
 | `NativeFunction` 调用原 API 或其他 API | 声明函数类型，通过 `GetProcAddress` 或 `original` 指针调用 |
 | `args[0]`、`this.context`、`retval` | detour 的真实参数、`original(...)` 的返回值；需要寄存器/栈信息时用汇编或 `__builtin_frame_address` 等自行实现，无法保证与 Frida 完全一致 |
 | `readUtf16String()` 等 | 带上限的指针读取（`tp::ReadWide(ptr, maxChars)`），并判断空指针 |

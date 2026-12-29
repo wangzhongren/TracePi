@@ -22,6 +22,7 @@ import {
   compare,
   featureMarkdown,
   AGENT_TOOLS,
+  MAX_PANEL_INPUT_CHARS,
 } from "./.pi/extensions/reverse.ts";
 import { ModelSettings, DEFAULT_THINKING } from "./models.mjs";
 import { recordTurn } from "./recorder.mjs";
@@ -37,6 +38,7 @@ import {
 } from "./watch.ts";
 import { testReadiness, testPagePayload, assessmentPrompt } from "./testing.ts";
 import { attachTestStream } from "./stream.ts";
+import { openPanel as launchPanelWindow, openMainWindow as launchMainWindow } from "./windows.mjs";
 
 export async function createPi(flow, settings = new ModelSettings(join(root, ".local"))) {
   let selected, suggestion;
@@ -99,7 +101,7 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
       },
     ],
     systemPrompt:
-      "你是 TracePi 的 Windows 程序分析助手。工作台有两个助手页签：分析助手（由用户消息中的 /skill:reverse 指令开始）负责静态研究、Frida 调试验证、功能观察和报告；注入助手（由 /skill:inject 指令开始）负责编写 Frida 注入脚本与控制面板、维护 MinHook 打包会话（把选中的 Frida 脚本转换为 native 运行时钩子并用 packager 编译为带 WebSocket 服务的 TracePiHooks.dll）。按当前消息对应的技能约束工作，不要混淆两个助手的职责。你拥有完整的 shell 能力（bash、powershell）和文件读写工具（read、grep、find、ls、write、edit），可以执行任意命令、编写并运行脚本（项目 .venv 已安装 pefile、capstone、frida，可通过 .venv/Scripts/python.exe -I 调用）。静态研究可以直接运行项目根目录的 .venv/Scripts/python.exe -I worker.py <peinfo|strings|functions|disasm|xrefs> \"<样本路径>\" '<JSON参数>'（PowerShell 中用 .\\.venv\\Scripts\\python.exe；PE/编译信息、字符串搜索、函数列表、反汇编、交叉引用，JSON 可传 file 研究同目录伴随 DLL），也可以自行编写 Python 或 shell 脚本做更深入的分析。也可以调用 reverse_evidence 获取当前任务的静态分析、运行快照、功能观察和测试记录，并在 Frida 运行期间通过 frida_inject 注入脚本调试和验证运行时数据。分析程序时先用静态研究（导入导出、字符串、函数与汇编、伴随 DLL、交叉引用）形成具体假设，再用 Frida 调试验证；不要把 Frida 当作跳过静态分析的手段。只依据实际观测到的证据回答，推断需标注，证据不足时明确说明。用户可能在对话中附带截图或图片，模型支持图片输入时结合图片内容回答。使用中文纯文本，简明解释结论及其限制。",
+      "你是 TracePi 的 Windows 程序分析助手。工作台有两个助手页签：分析助手（由用户消息中的 /skill:reverse 指令开始）负责静态研究、Frida 调试验证、功能观察和报告；注入助手（由 /skill:inject 指令开始）负责编写 Frida 注入脚本与控制面板、维护 MinHook 打包会话（把选中的 Frida 脚本转换为 native 运行时钩子并用 packager 编译为带 WebSocket 服务的 TracePiHooks.dll）。按当前消息对应的技能约束工作，不要混淆两个助手的职责。你拥有完整的 shell 能力（bash、powershell）和文件读写工具（read、grep、find、ls、write、edit），可以执行任意命令、编写并运行脚本（项目 .venv 已安装 pefile、capstone、frida，可通过 .venv/Scripts/python.exe -I 调用）。静态研究可以直接运行项目根目录的 .venv/Scripts/python.exe -I worker.py <peinfo|strings|functions|disasm|xrefs> \"<样本路径>\" '<JSON参数>'（PowerShell 中用 .\\.venv\\Scripts\\python.exe；PE/编译信息、字符串搜索、函数列表、反汇编、交叉引用，JSON 可传 file 研究同目录伴随 DLL），也可以自行编写 Python 或 shell 脚本做更深入的分析。也可以调用 reverse_evidence 获取当前任务的静态分析、运行快照、功能观察和测试记录（含 caseId），并在 Frida 运行期间通过 frida_inject 注入脚本调试和验证运行时数据。需要确认目标程序的界面、对话框或操作后的界面变化时，可以通过 shell 运行 `.venv/Scripts/python.exe -I worker.py shot '{\"pid\":<目标进程 PID>,\"case\":\"<任务 ID>\"}'` 截取该进程的可见顶层窗口（PNG 保存到 cases/<任务 ID>/screenshots/，支持 list/title/hwnd/all/restore/out 参数），再用 read 读取返回的 screenshots[].file 查看图片；只有支持图片输入的模型才能看到截图内容，若 read 提示不支持图片就不要声称看到了截图。截图只是运行时 UI 观察，不能证明内部函数被调用，且最小化、管理员/受保护进程、UAC 安全桌面或独占/硬件加速画面可能失败或全黑。分析程序时先用静态研究（导入导出、字符串、函数与汇编、伴随 DLL、交叉引用）形成具体假设，再用 Frida 调试验证；不要把 Frida 当作跳过静态分析的手段。只依据实际观测到的证据回答，推断需标注，证据不足时明确说明。用户可能在对话中附带截图或图片，模型支持图片输入时结合图片内容回答。使用中文纯文本，简明解释结论及其限制。",
   });
   await loader.reload();
   const skillNames = new Set(loader.getSkills().skills.map((s) => s.name));
@@ -289,7 +291,7 @@ async function waitForServer(origin, ms) {
   return false;
 }
 
-export async function start({ dir, port = 0, open = false, settingsDir, sampleInterval = 2000, exitOnHandoff = false } = {}) {
+export async function start({ dir, port = 0, open = false, settingsDir, sampleInterval = 2000, exitOnHandoff = false, openPanelWindow = launchPanelWindow, openMainWindow = launchMainWindow } = {}) {
   const flow = new Workflow(dir);
   // 上次服务退出时用户没有手动停止的观测：目标进程仍在运行时自动重新连接继续观测。
   await flow.recover();
@@ -359,6 +361,33 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
     injections: c.injections ?? null,
     packaging: c.packaging ?? null,
   });
+  // 独立控制面板页面的数据：只包含指定控制面板脚本的元数据、源码与该脚本的日志。
+  const panelPayload = (c, scriptId) => {
+    const running = c.phase === "observing" && c.dynamic?.status === "running";
+    const script = (c.injections?.scripts ?? []).find((x) => x.id === scriptId);
+    return {
+      id: c.id,
+      caseName: c.sample?.name ?? "",
+      phase: c.phase,
+      running,
+      live: running && !!script && !script.removedAt && !script.error,
+      inputMax: MAX_PANEL_INPUT_CHARS,
+      script: script
+        ? {
+            id: script.id,
+            purpose: script.purpose,
+            source: script.source,
+            sample: script.sample,
+            injectedAt: script.injectedAt,
+            removedAt: script.removedAt,
+            error: script.error,
+            events: script.events,
+            panel: script.panel ?? null,
+          }
+        : null,
+      events: (c.injections?.events ?? []).filter((e) => e.script === scriptId),
+    };
+  };
 
   // 第二阶段：根据对话意图驱动的观察规则请求。每次请求绑定任务、观察编号、规则版本与采样截止编号。
   async function requestRule(caseId, watchId, model, request) {
@@ -624,6 +653,25 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
     }
     return true;
   }
+  // 独立控制面板页面的短期访问凭据：绑定任务与脚本编号，仅内存保存。
+  const panelKeys = new Map();
+  function issuePanelKey(id, script) {
+    const nowMs = Date.now();
+    for (const [k, v] of panelKeys) if (nowMs - v.created > 24 * 3600 * 1000) panelKeys.delete(k);
+    while (panelKeys.size >= 128) panelKeys.delete(panelKeys.keys().next().value);
+    const key = randomUUID();
+    panelKeys.set(key, { id, script, created: nowMs });
+    return key;
+  }
+  function validPanelKey(key, id, script) {
+    const entry = panelKeys.get(key);
+    if (!entry || entry.id !== id || entry.script !== script) return false;
+    if (Date.now() - entry.created > 24 * 3600 * 1000) {
+      panelKeys.delete(key);
+      return false;
+    }
+    return true;
+  }
 
   async function askAction(a, emit) {
     const c = await flow.refresh(a.id);
@@ -837,7 +885,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
           return state(c);
         }
         case "panel-trigger": {
-          return await flow.triggerScript(a.id, a.script, a.action);
+          return await flow.triggerScript(a.id, a.script, a.action, a.input);
         }
         case "auto-review": {
           if (typeof a.enabled !== "boolean") throw Error("参数无效。");
@@ -906,6 +954,35 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
           const key = issueTestKey(c.id);
           return { url: origin + "/test/" + c.id + "?key=" + key, key };
         }
+        case "panel-page": {
+          const c = flow.read(a.id);
+          const sid = typeof a.script === "string" ? a.script.trim() : "";
+          const script = (c.injections?.scripts ?? []).find((s) => s.id === sid);
+          if (!script?.panel) throw Error("控制面板脚本不存在或尚未注册控制面板。");
+          const key = issuePanelKey(c.id, sid);
+          return { url: origin + "/panel/" + c.id + "/" + sid + "?key=" + key, key };
+        }
+        case "panel-window": {
+          const c = flow.read(a.id);
+          const sid = typeof a.script === "string" ? a.script.trim() : "";
+          const script = (c.injections?.scripts ?? []).find((s) => s.id === sid);
+          if (!script?.panel) throw Error("控制面板脚本不存在或尚未注册控制面板。");
+          const key = issuePanelKey(c.id, sid);
+          const url = origin + "/panel/" + c.id + "/" + sid + "?key=" + key;
+          let launched;
+          try {
+            launched = openPanelWindow(url);
+          } catch (err) {
+            launched = { opened: false, reason: err?.message || "无法打开独立窗口" };
+          }
+          return {
+            url,
+            key,
+            opened: launched?.opened === true,
+            mode: launched?.opened === true ? launched.mode || "electron" : "browser",
+            ...(launched?.reason ? { reason: String(launched.reason) } : {}),
+          };
+        }
         case "package-start": {
           if (!a.model || !validModel(a.model) || a.model !== settings.data.active)
             throw Error("开启打包会话需要先连接模型并保持当前模型设置。");
@@ -935,14 +1012,24 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
   const pushTest = (caseId) => stream?.publish(caseId);
   // 工作台实时流（SSE）：采样、阶段变化和脚本回传日志在产生时立即推送，不再依赖页面轮询。
   const liveClients = new Set();
+  const panelClients = new Set();
   const unsubscribeLive = flow.subscribe((c) => {
-    if (!liveClients.size) return;
-    let frame = "";
-    for (const client of liveClients) {
+    if (liveClients.size) {
+      let frame = "";
+      for (const client of liveClients) {
+        if (client.caseId !== c.id) continue;
+        if (!frame) frame = "data: " + JSON.stringify(livePayload(c)) + "\n\n";
+        try {
+          client.res.write(frame);
+        } catch {}
+      }
+    }
+    for (const client of panelClients) {
       if (client.caseId !== c.id) continue;
-      if (!frame) frame = "data: " + JSON.stringify(livePayload(c)) + "\n\n";
+      const payload = panelPayload(c, client.scriptId);
+      if (!payload.script?.panel) continue;
       try {
-        client.res.write(frame);
+        client.res.write("data: " + JSON.stringify(payload) + "\n\n");
       } catch {}
     }
   });
@@ -1015,6 +1102,92 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         return res.end(JSON.stringify(testPagePayload(c)));
       }
+      // 独立控制面板页面与数据/操作/实时日志接口（凭任务+脚本绑定的一次性 key 访问）。
+      const panelId = /^\/panel\/([a-f0-9-]{36})\/(p[0-9]{1,6})$/.exec(pathname);
+      if (req.method === "GET" && panelId) {
+        if (!validPanelKey(query.get("key") || "", panelId[1], panelId[2]))
+          return fail(403, "控制面板访问凭据无效或已过期，请从工作台重新打开。");
+        const html = readFileSync(join(root, "ui", "panelpage.html"), "utf8");
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy":
+            "default-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        });
+        return res.end(html);
+      }
+      const panelData = /^\/panel-data\/([a-f0-9-]{36})\/(p[0-9]{1,6})$/.exec(pathname);
+      if (req.method === "GET" && panelData) {
+        if (!validPanelKey(query.get("key") || "", panelData[1], panelData[2]))
+          return fail(403, "控制面板访问凭据无效或已过期。");
+        const site = req.headers["sec-fetch-site"];
+        if (site && !["same-origin", "none"].includes(String(site))) return fail(403, "请从本地控制面板读取");
+        const c = flow.current?.id === panelData[1] ? flow.current : flow.read(panelData[1]);
+        const payload = panelPayload(c, panelData[2]);
+        if (!payload.script?.panel) return fail(404, "控制面板不存在或脚本已被移除。");
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        return res.end(JSON.stringify(payload));
+      }
+      const panelEvents = /^\/panel-events\/([a-f0-9-]{36})\/(p[0-9]{1,6})$/.exec(pathname);
+      if (req.method === "GET" && panelEvents) {
+        if (!validPanelKey(query.get("key") || "", panelEvents[1], panelEvents[2]))
+          return fail(403, "控制面板访问凭据无效或已过期。");
+        const site = req.headers["sec-fetch-site"];
+        if (site && !["same-origin", "none"].includes(String(site))) return fail(403, "请从本地控制面板读取");
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-store",
+          Connection: "keep-alive",
+        });
+        res.write("retry: 2000\n\n");
+        const client = { caseId: panelEvents[1], scriptId: panelEvents[2], res };
+        panelClients.add(client);
+        const heartbeat = setInterval(() => {
+          try {
+            res.write(": ping\n\n");
+          } catch {}
+        }, 15000);
+        heartbeat.unref?.();
+        req.on("close", () => {
+          clearInterval(heartbeat);
+          panelClients.delete(client);
+        });
+        const c = flow.current?.id === panelEvents[1] ? flow.current : flow.read(panelEvents[1]);
+        const initial = panelPayload(c, panelEvents[2]);
+        if (initial.script?.panel) res.write("data: " + JSON.stringify(initial) + "\n\n");
+        return;
+      }
+      const panelAction = /^\/panel-action\/([a-f0-9-]{36})\/(p[0-9]{1,6})$/.exec(pathname);
+      if (req.method === "POST" && panelAction) {
+        if (!validPanelKey(query.get("key") || "", panelAction[1], panelAction[2]))
+          return fail(403, "控制面板访问凭据无效或已过期。");
+        const site = req.headers["sec-fetch-site"];
+        if (site && !["same-origin", "none"].includes(String(site))) return fail(403, "请从本地控制面板操作");
+        if (req.headers["content-type"] !== "application/json") return fail(403, "请求格式错误");
+        let raw = "";
+        req.setEncoding("utf8");
+        for await (const part of req) {
+          raw += part;
+          if (raw.length > 64 * 1024) return fail(413, "请求过长。");
+        }
+        let body;
+        try {
+          body = JSON.parse(raw);
+        } catch {
+          return fail(400, "请求格式错误。");
+        }
+        const action = typeof body?.action === "string" ? body.action.trim() : "";
+        if (!action) return fail(400, "缺少 action。");
+        if (busy) return fail(409, "工作台正忙，请稍后再试。");
+        busy = true;
+        try {
+          const result = await flow.triggerScript(panelAction[1], panelAction[2], action, body?.input);
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify(result));
+        } finally {
+          busy = false;
+        }
+        return;
+      }
       // 工作台实时更新流（SSE）：同源页面携带本地令牌订阅当前任务。
       if (req.method === "GET" && pathname === "/events") {
         if (query.get("token") !== token) return fail(403, "请从本地工作台操作");
@@ -1064,7 +1237,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
       }
       if (
         req.method === "GET" &&
-        ["/", "/style.css", "/ui.js", "/records.js", "/logo.svg", "/testpage.js", "/testpage.css"].includes(pathname)
+        ["/", "/style.css", "/ui.js", "/records.js", "/logo.svg", "/testpage.js", "/testpage.css", "/panelpage.js", "/panelpage.css"].includes(pathname)
       ) {
         const path = pathname === "/" ? "index.html" : pathname.slice(1);
         const type = { html: "text/html", css: "text/css", js: "text/javascript", svg: "image/svg+xml" }[
@@ -1155,28 +1328,19 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
       } catch {}
     }
     liveClients.clear();
+    for (const client of panelClients) {
+      try {
+        client.res.end();
+      } catch {}
+    }
+    panelClients.clear();
     stream?.close();
     flow.disconnect();
   });
   await new Promise((ok, fail) => server.once("error", fail).listen(port, "127.0.0.1", ok));
   origin = "http://127.0.0.1:" + server.address().port;
   console.log("TracePi  " + origin + "  ·  关闭此窗口或按 Ctrl+C 停止服务");
-  if (open) {
-    const edge = join(
-      process.env["ProgramFiles(x86)"] || "",
-      "Microsoft",
-      "Edge",
-      "Application",
-      "msedge.exe",
-    );
-    if (existsSync(edge))
-      spawn(edge, ["--app=" + origin, "--window-size=1440,930"], { detached: true, stdio: "ignore" }).unref();
-    else
-      spawn("rundll32.exe", ["url.dll,FileProtocolHandler", origin], {
-        windowsHide: true,
-        stdio: "ignore",
-      }).unref();
-  }
+  if (open) openMainWindow(origin);
   return { origin, pi, flow, server };
 }
 

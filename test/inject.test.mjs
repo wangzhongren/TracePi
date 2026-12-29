@@ -87,6 +87,7 @@ function attachProbeObserver(flow) {
           return next({ inject: { cmd: "inject", id: command.id, ok: true }, events });
         }
         if (command.cmd === "trigger") {
+          flow.lastTrigger = command;
           if (command.action === "broken")
             return next({ inject: { cmd: "trigger", id: command.id, ok: false, error: "脚本未在运行。" }, events: [] });
           return next({
@@ -96,7 +97,13 @@ function attachProbeObserver(flow) {
                 script: command.id,
                 type: "send",
                 at: 20,
-                data: JSON.stringify({ tracePi: "panel", action: command.action, ok: true, result: "ok" }),
+                data: JSON.stringify({
+                  tracePi: "panel",
+                  action: command.action,
+                  ...(command.input !== undefined ? { input: command.input } : {}),
+                  ok: true,
+                  result: command.input !== undefined ? "echo:" + command.input : "ok",
+                }),
               },
             ],
           });
@@ -231,29 +238,83 @@ test("injection responses have no event cap and panels register, persist and tri
     flow.registerPanel(id, { scriptId: "p1", title: "面板", buttons: [{ id: "a", label: "A" }, { id: "a", label: "B" }] }),
     /重复/,
   );
+  await assert.rejects(
+    flow.registerPanel(id, { scriptId: "p1", title: "面板", buttons: [{ id: "a", label: "A", input: 123 }] }),
+    /input 格式无效/,
+  );
   const registered = await flow.registerPanel(id, {
     scriptId: "p1",
     title: "求和面板",
     description: "触发与日志测试",
-    buttons: [{ id: "status", label: "查看状态" }],
+    buttons: [
+      { id: "status", label: "查看状态", description: "返回当前状态" },
+      {
+        id: "echo",
+        label: "回显",
+        description: "原样返回输入文本",
+        input: { label: "文本内容", placeholder: "输入要回显的文本", default: "默认值", required: true, multiline: true },
+      },
+      { id: "note", label: "备注", input: "备注内容" },
+      { id: "optional", label: "可选输入", input: { label: "可选内容", required: false } },
+    ],
   });
   assert.equal(registered.ok, true);
   assert.equal(registered.panel.title, "求和面板");
   assert.equal(registered.scripts.find((s) => s.id === "p1").panel.buttons[0].id, "status");
+  const echoButton = registered.panel.buttons.find((b) => b.id === "echo");
+  assert.equal(echoButton.description, "原样返回输入文本");
+  assert.deepEqual(echoButton.input, {
+    label: "文本内容",
+    placeholder: "输入要回显的文本",
+    default: "默认值",
+    required: true,
+    multiline: true,
+  });
+  assert.deepEqual(registered.panel.buttons.find((b) => b.id === "note").input, {
+    label: "备注内容",
+    required: true,
+    multiline: false,
+  });
+  assert.equal(registered.panel.buttons.find((b) => b.id === "optional").input.required, false);
   const saved = JSON.parse(readFileSync(join(dir, id, "case.json"), "utf8"));
   assert.equal(saved.injections.scripts.find((s) => s.id === "p1").panel.title, "求和面板");
+  assert.equal(saved.injections.scripts.find((s) => s.id === "p1").panel.buttons[1].input.label, "文本内容");
   assert.match(evidence(flow.current).injection.note, /register/);
-  assert.deepEqual(evidence(flow.current).injection.scripts[0].panel.buttons, ["status"]);
+  assert.deepEqual(evidence(flow.current).injection.scripts[0].panel.buttons, [
+    { id: "status", label: "查看状态", description: "返回当前状态" },
+    { id: "echo", label: "回显", description: "原样返回输入文本", input: "文本内容", required: true },
+    { id: "note", label: "备注", input: "备注内容", required: true },
+    { id: "optional", label: "可选输入", input: "可选内容", required: false },
+  ]);
 
   // 触发按钮：动作消息下发，结果作为事件回传；观测回复可直接携带事件
   const before = flow.current.injections.events.length;
   const triggered = await flow.triggerScript(id, "p1", "status");
   assert.equal(triggered.ok, true);
   assert.equal(triggered.action, "status");
+  assert.equal(flow.lastTrigger.input, undefined);
   const events = flow.current.injections.events;
   assert.equal(events.length, before + 1);
   assert.match(events.at(-1).data, /"action":"status"/);
   await assert.rejects(flow.triggerScript(id, "p1", "nope"), /面板按钮不存在/);
+
+  // 带输入的操作：必填/类型/长度校验通过后，输入文本随触发命令下发并在处理函数结果中回传
+  await assert.rejects(flow.triggerScript(id, "p1", "echo"), /请输入「文本内容」后再执行/);
+  await assert.rejects(flow.triggerScript(id, "p1", "echo", "   \n "), /请输入「文本内容」后再执行/);
+  await assert.rejects(flow.triggerScript(id, "p1", "echo", 123), /输入内容必须是文本/);
+  await assert.rejects(flow.triggerScript(id, "p1", "echo", "x".repeat(4001)), /不能超过 4000/);
+  const echoed = await flow.triggerScript(id, "p1", "echo", "你好\nworld");
+  assert.equal(echoed.ok, true);
+  assert.equal(flow.lastTrigger.input, "你好\nworld");
+  assert.equal(flow.lastTrigger.action, "echo");
+  const echoEvent = flow.current.injections.events.at(-1);
+  assert.match(echoEvent.data, /"action":"echo"/);
+  assert.match(echoEvent.data, /"input":"你好\\nworld"/);
+  assert.match(echoEvent.data, /"result":"echo:你好\\nworld"/);
+  // 可选输入允许留空，空字符串同样随命令下发
+  const optional = await flow.triggerScript(id, "p1", "optional", "");
+  assert.equal(optional.ok, true);
+  assert.equal(flow.lastTrigger.input, "");
 
   // 底层命令失败时把错误带回给调用方
   const second = await flow.registerPanel(id, {
@@ -324,7 +385,15 @@ setInterval(function () { send({ probe: "tick" }); }, 80);`;
         scriptId: panelId,
         title: "演示面板",
         description: "模板自检",
-        buttons: [{ id: "status", label: "读取状态" }],
+        buttons: [
+          { id: "status", label: "读取状态", description: "返回进程与模块概况" },
+          {
+            id: "echo",
+            label: "回显文本",
+            description: "把输入内容原样返回",
+            input: { label: "文本内容", placeholder: "输入要回显的文本", required: true, multiline: false },
+          },
+        ],
       });
       assert.equal(registered.ok, true);
       assert.equal(registered.panel.title, "演示面板");
@@ -340,6 +409,19 @@ setInterval(function () { send({ probe: "tick" }); }, 80);`;
       assert.ok(panelLog, "按钮触发结果应作为日志事件流式回传");
       assert.match(panelLog.data, /"action": "status"/);
       assert.match(panelLog.data, /"modules":/);
+      // 带输入的操作：输入文本经 worker 的 args 传给模板处理函数，并随结果回传
+      const echoFired = await flow.triggerScript(c.id, panelId, "echo", "模板输入-123");
+      assert.equal(echoFired.ok, true);
+      let echoLog;
+      for (let i = 0; i < 60 && !echoLog; i++) {
+        await sleep(50);
+        echoLog = flow.current.injections.events.find(
+          (e) => e.script === panelId && /"action": "echo"/.test(e.data) && e.data.includes("模板输入-123"),
+        );
+      }
+      assert.ok(echoLog, "带输入的操作应把输入文本传给处理函数并回传结果");
+      assert.match(echoLog.data, /"input": "模板输入-123"/);
+      assert.match(echoLog.data, /"echo": "模板输入-123"/);
       await assert.rejects(flow.triggerScript(c.id, panelId, "missing"), /面板按钮不存在/);
 
       const bad = await flow.injectScript(c.id, { source: "this is not valid {{{", purpose: "错误脚本" });
@@ -603,6 +685,210 @@ test("SSE streams live injection events and panel-trigger calls the script actio
     controller.abort();
     reader.cancel().catch(() => {});
   }
+});
+
+test("standalone control panel page: script info, operation, result and live logs", async (t) => {
+  const dir = join(temp, "api-panel-page");
+  const launched = [];
+  let canOpenWindow = true;
+  const instance = await start({
+    dir,
+    sampleInterval: 0,
+    openPanelWindow: (url) => {
+      if (!canOpenWindow) return { opened: false, reason: "未找到 Electron" };
+      launched.push(url);
+      return { opened: true, mode: "electron" };
+    },
+  });
+  const { origin, pi, server, flow } = instance;
+  t.after(() => {
+    server.close();
+    pi.session.dispose();
+  });
+  const html = await (await fetch(origin)).text();
+  const token = html.match(/name="local" content="([^"]+)"/)[1];
+  const headers = { "Content-Type": "application/json", Origin: origin, "X-TracePi": token };
+  const send = async (op, fields = {}) => {
+    const r = await fetch(origin + "/api", { method: "POST", headers, body: JSON.stringify({ op, ...fields }) });
+    const result = await r.json();
+    assert.ok(r.ok, result.error);
+    return result;
+  };
+  const id = randomUUID();
+  flow.current = makeCase(id, makeSample());
+  attachProbeObserver(flow);
+  const injected = await flow.injectScript(id, { source: "send({ probe: 'panel-page' });", purpose: "独立面板脚本" });
+  assert.equal(injected.ok, true, injected.error);
+  await flow.registerPanel(id, {
+    scriptId: injected.id,
+    title: "独立面板",
+    description: "独立页面测试",
+    buttons: [
+      { id: "status", label: "状态", description: "返回状态信息" },
+      {
+        id: "echo",
+        label: "回显",
+        description: "原样返回输入文本",
+        input: { label: "文本内容", placeholder: "输入要回显的文本", required: true, multiline: false },
+      },
+    ],
+  });
+
+  const page = await send("panel-page", { id, script: injected.id });
+  assert.match(page.url, new RegExp("^" + origin + "/panel/" + id + "/" + injected.id + "\\?key="));
+  // 点击控制面板用 Electron 独立窗口打开：服务端把带凭据的页面地址交给窗口启动器
+  const panelWindow = await send("panel-window", { id, script: injected.id });
+  assert.equal(panelWindow.opened, true);
+  assert.equal(panelWindow.mode, "electron");
+  assert.match(panelWindow.url, new RegExp("^" + origin + "/panel/" + id + "/" + injected.id + "\\?key="));
+  assert.equal(launched.at(-1), panelWindow.url);
+  assert.equal((await fetch(panelWindow.url)).status, 200);
+  // Electron 不可用时返回 opened:false 和有效地址，由主界面回退到浏览器窗口
+  canOpenWindow = false;
+  const fallback = await send("panel-window", { id, script: injected.id });
+  assert.equal(fallback.opened, false);
+  assert.equal(fallback.mode, "browser");
+  assert.match(fallback.reason, /Electron/);
+  assert.equal((await fetch(fallback.url)).status, 200);
+  canOpenWindow = true;
+  await assert.rejects(send("panel-window", { id, script: "p999999" }), /控制面板脚本不存在/);
+  const pageHtml = await (await fetch(page.url)).text();
+  assert.match(pageHtml, /panelpage\.js/);
+  assert.match(pageHtml, /panelpage\.css/);
+  assert.equal((await fetch(origin + "/panelpage.js")).status, 200);
+  assert.equal((await fetch(origin + "/panelpage.css")).status, 200);
+  const dataPath = (kind) => origin + "/" + kind + "/" + id + "/" + injected.id + "?key=" + page.key;
+
+  const denied = await fetch(origin + "/panel/" + id + "/" + injected.id + "?key=bad");
+  assert.equal(denied.status, 403);
+  assert.equal((await fetch(dataPath("panel-data").replace(page.key, "bad"))).status, 403);
+
+  const payload = await (await fetch(dataPath("panel-data"))).json();
+  assert.equal(payload.id, id);
+  assert.equal(payload.live, true);
+  assert.equal(payload.script.purpose, "独立面板脚本");
+  assert.equal(payload.script.panel.title, "独立面板");
+  assert.equal(payload.script.panel.buttons[0].id, "status");
+  assert.equal(payload.script.panel.buttons[0].description, "返回状态信息");
+  assert.equal(payload.script.panel.buttons[1].input.label, "文本内容");
+  assert.equal(payload.script.panel.buttons[1].input.required, true);
+  assert.equal(payload.inputMax, 4000);
+  assert.match(payload.script.source, /panel-page/);
+  assert.ok(Array.isArray(payload.events));
+
+  const triggered = await fetch(dataPath("panel-action"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "status" }),
+  });
+  const triggerJson = await triggered.json();
+  assert.equal(triggered.status, 200, triggerJson.error);
+  assert.equal(triggerJson.ok, true);
+  const after = await (await fetch(dataPath("panel-data"))).json();
+  assert.ok(
+    after.events.some(
+      (e) => e.data.includes('"tracePi":"panel"') && e.data.includes('"action":"status"'),
+    ),
+  );
+
+  // 带输入的操作：必填输入缺失时拒绝；提交输入文本后随触发命令下发并回传结果
+  const missingInput = await fetch(dataPath("panel-action"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "echo" }),
+  });
+  assert.equal(missingInput.status, 400);
+  assert.match((await missingInput.json()).error, /请输入「文本内容」后再执行/);
+  const echoResponse = await fetch(dataPath("panel-action"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "echo", input: "你好，面板" }),
+  });
+  const echoJson = await echoResponse.json();
+  assert.equal(echoResponse.status, 200, echoJson.error);
+  assert.equal(echoJson.ok, true);
+  assert.equal(flow.lastTrigger.action, "echo");
+  assert.equal(flow.lastTrigger.input, "你好，面板");
+  const echoed = await (await fetch(dataPath("panel-data"))).json();
+  assert.ok(
+    echoed.events.some(
+      (e) =>
+        e.data.includes('"action":"echo"') &&
+        e.data.includes('"input":"你好，面板"') &&
+        e.data.includes('"result":"echo:你好，面板"'),
+    ),
+  );
+
+  const controller = new AbortController();
+  const stream = await fetch(dataPath("panel-events"), { signal: controller.signal });
+  assert.equal(stream.status, 200);
+  assert.match(stream.headers.get("content-type"), /text\/event-stream/);
+  const reader = stream.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const nextFrame = async (predicate) => {
+    for (;;) {
+      const match = buffer.match(/data: (\{.*\})\n\n/);
+      if (match) {
+        buffer = buffer.slice(match.index + match[0].length);
+        const frame = JSON.parse(match[1]);
+        if (predicate(frame)) return frame;
+        continue;
+      }
+      const chunk = await reader.read();
+      if (chunk.done) throw Error("控制面板 SSE 提前结束");
+      buffer += decoder.decode(chunk.value, { stream: true });
+    }
+  };
+  const guard = setTimeout(() => controller.abort(), 5000);
+  try {
+    const initial = await nextFrame((f) => f.id === id && f.script?.id === injected.id);
+    assert.equal(initial.script.panel.title, "独立面板");
+    const again = await fetch(dataPath("panel-action"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "status" }),
+    });
+    assert.equal(again.status, 200);
+    const live = await nextFrame(
+      (f) => Array.isArray(f.events) && f.events.some((e) => e.data.includes('"action":"status"')),
+    );
+    assert.equal(live.live, true);
+  } finally {
+    clearTimeout(guard);
+    controller.abort();
+    reader.cancel().catch(() => {});
+  }
+
+  const nonPanel = await flow.injectScript(id, { source: "send({ plain: true });", purpose: "普通探针" });
+  await assert.rejects(send("panel-page", { id, script: nonPanel.id }), /控制面板/);
+  const missing = await fetch(dataPath("panel-action"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "" }),
+  });
+  assert.equal(missing.status, 400);
+});
+
+test("main workbench window launches through the desktop launcher at startup", async (t) => {
+  const dir = join(temp, "api-main-window");
+  const opened = [];
+  const instance = await start({
+    dir,
+    sampleInterval: 0,
+    open: true,
+    openMainWindow: (url) => {
+      opened.push(url);
+      return { opened: true, mode: "electron" };
+    },
+  });
+  t.after(() => {
+    instance.server.close();
+    instance.pi.session.dispose();
+  });
+  assert.deepEqual(opened, [instance.origin]);
+  assert.match(opened[0], /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.equal((await fetch(opened[0])).status, 200);
 });
 
 test("thinking level API stores the preference and passes it to the provider", async (t) => {

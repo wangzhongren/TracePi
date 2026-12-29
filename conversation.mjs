@@ -71,6 +71,7 @@ export function promptFor(c, question, mode = "chat", assistant = "analysis") {
     );
   }
   const brief = {
+    caseId: c.id,
     phase: c.phase,
     arch: e.S1.arch,
     entry: e.S1.entry,
@@ -343,6 +344,9 @@ export function localReply(c, question) {
   let q = question.toLowerCase();
   const watched = watchAnswer(c, q);
   if (watched) return watched;
+  if (/截图|截屏|屏幕|界面/.test(q) && /截图|截屏|看看|看一下|获取|保存|拍/.test(q)) {
+    return "UI 截图由智能体在需要时完成：连接支持图片输入的模型并启动 Frida 观测后，AI 可以通过 shell 运行 worker.py shot 截取目标进程窗口（PNG 保存到 cases/<任务 ID>/screenshots/），再用 read 查看截图；本地规则模式无法调用模型看图。";
+  }
   if (/动态(?:获取|拿|取|采集)|注入|hook|挂钩|插桩/.test(q)) {
     if (c.dynamic?.interactive && c.dynamic.status === "running")
       return "Frida 正在运行，注入已自动开启：可以在主聊天连接模型，让 AI 编写 Frida 注入脚本并注入当前进程，动态获取函数调用、入参、返回值等数据。注入的脚本通过 send() 回传数据，随后可在对话里读取或卸载。";

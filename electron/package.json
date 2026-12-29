@@ -1,0 +1,7 @@
+{
+  "name": "tracepi-desktop",
+  "productName": "TracePi",
+  "private": true,
+  "type": "module",
+  "main": "main.mjs"
+}

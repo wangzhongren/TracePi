@@ -1,6 +1,6 @@
 # TracePi · Windows 逆向分析工作台
 
-在 Windows 上安装 Node.js 22.19 或更高版本和 Python 3.12（含 Tk 与 py 启动器），双击 **启动工作台.cmd**。首次启动会安装项目依赖。默认用 Edge 独立窗口显示本地界面。没有 Edge 时使用默认浏览器。启动窗口也提供本次的本机地址。关闭命令窗口或按 Ctrl+C 停止服务。
+在 Windows 上安装 Node.js 22.19 或更高版本和 Python 3.12（含 Tk 与 py 启动器），双击 **启动工作台.cmd**。首次启动会安装项目依赖。默认用 Electron 独立窗口显示主工作台（Electron 不可用时回退到 Edge 应用窗口，再不可用时使用默认浏览器）。启动窗口也提供本次的本机地址。关闭命令窗口或按 Ctrl+C 停止服务。
 
 仓库仅包含示例程序源码。分析自己的程序可直接启动工作台。要使用“示例程序”或运行完整测试，请先安装 MSVC C++ 构建工具和 Windows SDK，在项目根目录运行 `demo\build.cmd`，然后重新打开工作台。
 
@@ -47,15 +47,32 @@ Frida 观测中，在聊天里说出想研究的功能，例如“我要分析�
 
 推荐过程：`peinfo` / 区段与导入 → `strings` 找业务字符串 → `xrefs` 定位引用字符串或 API 的函数 → `functions` / `disasm` 阅读函数汇编 → 对同目录 DLL 用 `file` 做同样研究 → 归纳候选函数 RVA、调用链与假设 → 需要运行验证时再打开 Frida，用注入脚本 hook 这些具体地址或 API 核对入参、返回值与执行路径。静态困难（加壳、高熵、运行时解密或动态代码）需明确说明，再用 Frida 辅助验证。外壳字符串搜索与反汇编不构成反编译：只输出汇编指令，不生成伪代码。
 
+## 进程 UI 截图（智能体）
+
+需要确认目标程序的界面、对话框或操作后的界面变化时，智能体可以通过已有的 shell 工具调用 `worker.py shot` 截取目标进程的可见顶层窗口，再用内置 `read` 工具查看 PNG（Pi 的 `read` 会把图片作为附件发给支持图片输入的模型；模型不支持时会收到明确提示）。不需要额外工具接口，也保持“静态研究优先 → Frida 调试 → 截图辅助验证 UI”的流程。
+
+```powershell
+# 枚举目标 PID 的可见顶层窗口，不截图
+.\.venv\Scripts\python.exe -I worker.py shot '{"pid":1234,"list":true}'
+# 默认截取面积最大的窗口，保存到 cases/<任务 ID>/screenshots/
+.\.venv\Scripts\python.exe -I worker.py shot '{"pid":1234,"case":"<任务 ID>"}'
+# 按标题或窗口句柄选择窗口；all 截取全部匹配窗口（最多 8 个）
+.\.venv\Scripts\python.exe -I worker.py shot '{"pid":1234,"case":"<任务 ID>","title":"登录"}'
+```
+
+参数：`pid`（必填，当前任务的目标进程 ID，可从 `reverse_evidence` 的 `caseId` 与 `dynamic.pid` / `D1.pid` 获取）、`case`（任务 ID，输出到 `cases/<任务 ID>/screenshots/`）或 `out`（自定义 `.png` 路径）、`list`、`title`、`hwnd`、`all`、`restore`（恢复最小化窗口后截图）。返回 `windows`（hwnd、标题、类名、矩形、是否最小化、是否前台）与 `screenshots`（相对路径 `file`、宽高、字节数、截图方式 PrintWindow/BitBlt、是否恢复过窗口）。
+
+截图实现基于 Windows GDI（ctypes，无额外依赖）：按显示器 DPI 感知，优先 `PrintWindow(PW_RENDERFULLCONTENT)`，失败或全黑时回退到屏幕 `BitBlt`，PNG 直接写入任务目录。已知限制：只截取指定 PID 的可见顶层窗口；最小化窗口需显式 `restore:true`，管理员/受保护进程、TracePi 权限不足、UAC 安全桌面、独占全屏或硬件加速/DirectX/DRM 画面可能失败或全黑；屏幕回退可能包含遮挡窗口。截图是运行时 UI 观察，不能证明内部函数被调用；应只截取当前任务目标进程，避免截到无关的敏感窗口。
+
 ## Frida 注入与动态获取数据
 
 只要「Frida」开关打开（观测运行中），注入能力就自动开放，不需要额外的注入开关：主聊天界面会明确提示“可以编写 Frida 注入脚本并注入当前进程”，`reverse_evidence` 的 `injection.available` 为 true，模型直接获得 `frida_inject` 工具。Frida 在这里用作调试与验证：模型会先用 shell 运行 `worker.py` 的静态研究命令定位候选函数或导入 API，再注入针对具体地址的脚本；即使 Frida 已在运行，也应先做静态定位。连接模型后，在聊天里说“来动态获取数据”或直接描述想观察的调用，模型可以编写 Frida JavaScript 程序并调用 `frida_inject` 工具注入到已确认启动的当前 Frida 会话中：
 
 - `action=inject`：提交脚本（最多 20000 个字符，同时运行的脚本数量不限），脚本用 `send(数据)` 回传日志；注入后立即返回脚本编号（如 `p1`），事件通过流式通道实时推送到工作台并保存到任务记录，不设条数或字符长度上限。
 - `action=events`：读取脚本的全部事件，可用 `id` 只看某个脚本；`action=unload` / `list`：卸载脚本或查看脚本状态。
-- `action=register`：把正在运行的脚本注册为右侧「Frida 注入」视图的**控制面板**：提供 `title`（标题）、可选 `description` 与 `buttons`（`[{id, label}]`，`id` 对应模板 `handlers` 中的函数名）。面板实时显示该脚本的日志，点击按钮即调用对应处理函数，返回值或异常作为日志回传。
+- `action=register`：把正在运行的脚本注册为右侧「Frida 注入」视图的**控制面板**：提供 `title`（标题）、可选 `description` 与 `buttons`（`[{id, label, description?, input?}]`，`id` 对应模板 `handlers` 中的函数名，`label` 是菜单文字，`description` 是选中后显示的说明）。按钮用于向脚本下发操作、脚本用 `send()` 回传结果与日志，构成双向通信；点击「执行」即调用对应处理函数，返回值或异常作为日志回传。需要用户输入文本的操作在按钮上声明 `input`（`{ label, placeholder, default, required, multiline }`，单次最多 4000 字符）：独立窗口会显示输入框和「执行」按钮，处理函数的第一个参数会收到输入文本。只有至少注册了一个按钮的控制面板脚本才能转为 MinHook。
 
-控制面板脚本模板位于 `templates/frida-panel.js`：AI 先用 `read` 查看模板，按模板编写脚本（`handlers` 定义按钮处理函数，`send()` 回传日志，模板通过 `recv("action")` 分发按钮动作），再用 `frida_inject` 注入测试并查看日志，测试通过后调用 `action=register` 注册。注册后在「Frida 注入」视图出现控制面板卡片：日志实时流式显示（无条数或长度上限），按钮可触发脚本功能；脚本卸载、观测结束或连接重连后按钮会禁用，重新注入并注册即可。
+控制面板脚本模板位于 `templates/frida-panel.js`：AI 先用 `read` 查看模板，按模板编写脚本（`handlers` 定义操作的函数，声明了 `input` 的操作会收到输入文本，`send()` 回传日志，模板通过 `recv("action")` 分发动作；Frida 的 `recv` 回调只投递一次消息，模板在每次处理前重新注册以支持反复执行），再用 `frida_inject` 注入测试并查看日志，测试通过后调用 `action=register` 注册。注册后的脚本出现在「Frida 注入」视图的**控制面板**卡片列表中（含标题、用途、参数说明与可展开源码）；点击某个控制面板会用 **Electron 独立窗口**打开**独立控制面板页面**（Electron 不可用时回退到 Edge 应用窗口，再回退到浏览器标签页），三栏布局：左侧是**菜单**（列出全部操作，带 `input` 的操作标注「需输入」），中间上方是所选操作的**描述**，需要输入时显示输入框和**执行**按钮，中间下方是**返回结果**（最近一次执行操作的返回值或错误）；最右侧上方是**收到的消息内容**（最新一条脚本回传内容），下方是**滚动日志**（通过 SSE 实时追加全部脚本事件，无条数或长度上限，刷新日志不会打断输入）。脚本卸载、观测结束或连接重连后无法执行并提示原因，重新注入并注册即可。普通探测脚本不会出现在控制面板列表中，也不会被转换为 MinHook。
 
 注入脚本在目标进程内运行，脚本错误会作为失败原因或 `error` 事件返回，不影响观测继续采样。每个脚本回传的全部事件保存在 `case.json` 的 `injections` 中，随主聊天证据提供给模型，并写入逆向报告的“Frida 注入采集”章节；观测结束后不能继续注入，只能引用已保存的事件。工作台通过 SSE（`/events`）实时接收采样、阶段变化与脚本日志，连接不可用时回退到轮询。
 
@@ -68,9 +85,9 @@ Frida 观测中，在聊天里说出想研究的功能，例如“我要分析�
 - **分析助手**（默认）：负责静态研究、Frida 调试验证、功能观察与报告，对应 `.pi/skills/reverse/SKILL.md`。
 - **注入助手**：负责编写/修正 Frida 注入脚本、注册控制面板以及处理 MinHook 打包会话，对应 `.pi/skills/inject/SKILL.md`；连接模型后可用（未连接模型时不会执行本地规则）。
 
-右侧「Frida 注入」视图的**注入脚本**卡片会列出每个脚本的编号、状态、用途（`purpose`）和可展开查看的源码，并可勾选要打包的脚本。勾选后点击下方「MinHook 打包会话」中的**开启打包会话**：
+右侧「Frida 注入」视图的**注入脚本**卡片会列出每个脚本的编号、状态、用途（`purpose`）和可展开查看的源码。只有已注册控制面板且有按钮（能双向通信）的脚本会显示为「双向控制面板」并允许勾选；普通脚本或无按钮的控制面板脚本标记为不可转换、不能勾选，服务端也会拒绝转换。勾选后点击下方「MinHook 打包会话」中的**开启打包会话**：
 
-1. 工作台把选中脚本（含用途与源码）和任务样本摘要交给注入助手（一次性模型请求，不带工具），按 `native/PACKAGING.md` 契约生成 `cases/<任务 ID>/package/hooks.gen.cpp`。每个脚本的 `Interceptor.attach`、控制面板 `handlers`、`send()` 分别转换为 `TP_ADD_HOOK`、`TP_ADD_ACTION`、`tp::HookEvent`/`tp::EmitEvent`。
+1. 工作台把选中的双向控制面板脚本（含用途、控制面板标题/按钮与源码）和任务样本摘要交给注入助手（一次性模型请求，不带工具），按 `native/PACKAGING.md` 契约生成 `cases/<任务 ID>/package/hooks.gen.cpp`。每个脚本的 `Interceptor.attach`、控制面板 `handlers`、`send()` 分别转换为 `TP_ADD_HOOK`、`TP_ADD_ACTION`、`tp::HookEvent`/`tp::EmitEvent`，并逐一保留 `panel.buttons` 中的操作与日志事件。
 2. 服务端用 `packager.mjs` 调用项目 `.venv` 中的 `ziglang`（`zig cc` / `zig c++`，无需安装 MSVC），把生成的源码、`native/tracepi_runtime.cpp` 与内置的 MinHook 1.3.4 编译链接为 `cases/<任务 ID>/package/TracePiHooks.dll`。首次编译失败时会把编译器错误和上一次源码反馈给模型重试，最多 3 次；日志、错误与每次尝试实时写入打包卡片并通过 SSE 推送。
 3. 成功后可在卡片中查看端口、DLL 大小与 SHA-256、编译器输出并**下载 DLL**；也可点击**重新编译**（用磁盘上的 `hooks.gen.cpp`）或**让注入助手修复**（切换到注入助手并预填任务、包目录和错误信息，由注入助手通过 shell 读取文件、修改源码并运行 `node packager.mjs build "cases/<任务 ID>/package" <x64|x86> [端口]`）。
 
@@ -89,7 +106,7 @@ Frida 观测中，在聊天里说出想研究的功能，例如“我要分析�
 
 ## 测试用例、DLL 与独立测试页（第三、第四阶段）
 
-主工作台顶部提供「静态分析」「Frida 注入」「记录与报告」三个按钮，点击切换右侧面板显示的视图，不再把所有内容堆在一起：静态分析视图展示区段、导入表、文件信息、导出表、资源与同目录文件以及静态研究说明；Frida 注入视图展示控制面板、注入脚本列表（用途、源码与打包勾选）、MinHook 打包会话、Frida 动态观测与模块清单（均通过 SSE 实时更新）；记录与报告视图展示功能文档与调用记录、测试与报告。停止观测并生成报告后，测试用例区域会先核对已写入观测报告、静态与动态记录的样本摘要一致且 D1 存在；观测失败、记录损坏或尚未生成报告时显示具体原因并停止测试。之后可由模型（或本地默认）从同一份记录提出候选用例，只接受 `architecture_match`、`image_match`、`module_presence`、`module_diff` 四种检查类型与当前任务真实存在的证据编号（S1、S2、D1、D2、D3）；未知字段、命令、代码、外部地址和直接标记结果的字段一律拒绝。引用不存在证据的建议单独列出并忽略，其余有效用例保留。任务不会锁定：重新打开「Frida」开关再次观测并停止后，报告会按最新记录重新生成，已有测试用例也会自动重新核对。
+主工作台顶部提供「静态分析」「Frida 注入」「记录与报告」三个按钮，点击切换右侧面板显示的视图，不再把所有内容堆在一起：静态分析视图展示区段、导入表、文件信息、导出表、资源与同目录文件以及静态研究说明；Frida 注入视图展示控制面板脚本列表（点击打开独立的控制面板页面）、注入脚本列表（用途、源码，仅双向控制面板脚本可勾选打包）、MinHook 打包会话、Frida 动态观测与模块清单（均通过 SSE 实时更新）；记录与报告视图展示功能文档与调用记录、测试与报告。停止观测并生成报告后，测试用例区域会先核对已写入观测报告、静态与动态记录的样本摘要一致且 D1 存在；观测失败、记录损坏或尚未生成报告时显示具体原因并停止测试。之后可由模型（或本地默认）从同一份记录提出候选用例，只接受 `architecture_match`、`image_match`、`module_presence`、`module_diff` 四种检查类型与当前任务真实存在的证据编号（S1、S2、D1、D2、D3）；未知字段、命令、代码、外部地址和直接标记结果的字段一律拒绝。引用不存在证据的建议单独列出并忽略，其余有效用例保留。任务不会锁定：重新打开「Frida」开关再次观测并停止后，报告会按最新记录重新生成，已有测试用例也会自动重新核对。
 
 结果由本地独立核对器按固定规则计算为**通过、有差异、证据不足**：D2 缺失时架构仍可核对，模块变化标记为证据不足；映像大小差异只作为观察结果。本地复核按功能名关联功能文档与调用记录，对照预期与多次调用的返回值/出参；缺失调用记录或仅一次观察时标明验证范围。模型不能直接给出结果，切换任务后废弃过期候选。
 
@@ -180,14 +197,14 @@ Pi 分析助手同时开放本机文件与命令工具：`read`、`grep`、`find
 
 [第三阶段测试设计](docs/第三阶段测试设计.md) 说明怎样用第二步快照生成可复核的测试用例、独立测试页与 DLL 交付；已接入工作台（`testing.ts`、`dllgen.ts`、`stream.ts`、`ui/testpage.*`）。
 
-需要 Windows、Node.js 22.19 或更高、Python 3.12（含 Tk 与 py 启动器）。首次启动如缺依赖，脚本会从 npm 和 pip 安装到项目目录。开发验证使用 `npm.cmd ci --ignore-scripts`、`npm.cmd run check` 和 `npm.cmd test`。测试使用本地编译示例和本机模拟接口，无需真实模型密钥。安装 MSVC C++ 构建工具后可运行 `demo\build.cmd` 重编示例。
+需要 Windows、Node.js 22.19 或更高、Python 3.12（含 Tk 与 py 启动器）。首次启动如缺依赖，脚本会从 npm 和 pip 安装到项目目录（npm 依赖包含 Electron 运行时，用于主工作台与控制面板窗口）。开发验证使用 `npm.cmd ci --ignore-scripts`、`npm.cmd run check` 和 `npm.cmd test`。测试使用本地编译示例和本机模拟接口，无需真实模型密钥。安装 MSVC C++ 构建工具后可运行 `demo\build.cmd` 重编示例。
 
 - `.pi/extensions/reverse.ts` 负责阶段与样本校验、证据、`frida_inject` 工具、终端命令和报告。
 - `.pi/skills/reverse/SKILL.md` 是分析助手技能，规定先静态研究、再用 Frida 调试验证的工作流；`.pi/skills/inject/SKILL.md` 是注入助手技能，负责注入脚本、控制面板与 MinHook 打包修复。
 - `native/tracepi_runtime.{hpp,cpp}` 是自包含的 MinHook + WebSocket 运行时（`native/minhook/` 为内置的 MinHook 1.3.4），`packager.mjs` 用 zig 将其与生成的 `hooks.gen.cpp` 编译为 DLL，`packaging.mjs` 构造打包提示词并提取模型输出，`native/PACKAGING.md` 是生成源码契约。
 - `templates/frida-panel.js` 是控制面板脚本模板（`handlers` + `recv("action")` 分发 + `send()` 日志）。
-- `worker.py` 负责系统文件选择、pefile 解析、capstone 反汇编/字符串/函数/交叉引用静态研究，以及 Frida 模块观测和通过同一观测管道注入模型脚本、实时转发 `send()` 事件与下发控制面板按钮动作。
-- `templates/frida-panel.js` 是控制面板脚本模板（`handlers` + `recv("action")` 分发 + `send()` 日志）。
+- `worker.py` 负责系统文件选择、pefile 解析、capstone 反汇编/字符串/函数/交叉引用静态研究，按进程 PID 枚举窗口与 UI 截图（`shot`），以及 Frida 模块观测和通过同一观测管道注入模型脚本、实时转发 `send()` 事件与下发控制面板按钮动作。
+- `ui/panelpage.{html,css,js}` 是独立控制面板页面（左侧菜单、中间描述/输入/执行与返回结果、右侧收到的消息内容与滚动日志），由主工作台通过带随机访问密钥的同源地址打开。`windows.mjs` 负责启动桌面窗口：主工作台与控制面板都优先用 `electron/main.mjs`（同一 Electron 外壳，无菜单栏）加载，主窗口加载本机根地址、控制面板窗口加载 `/panel/...`；Electron 不可用时回退到 Edge 应用窗口，主工作台最后回退到默认浏览器。Electron 主窗口里外链用系统浏览器打开，独立测试页在应用内新窗口打开，提权重启后的新端口本机地址允许在同一窗口内跳转。
 - `models.mjs` 负责服务配置、密钥保护与思考强度保存，`conversation.mjs` 负责对话上下文、观察意图识别与操作建议。
 - `watch.ts` 负责第二阶段的规则校验、相邻快照差异聚合、规则视图、重复性与功能观察 Markdown。
 - `testing.ts` 负责第三阶段的进入前检查、候选校验、四类固定检查、本地复核与提示词；`dllgen.ts` 生成并编译托管类库与独立测试程序；`stream.ts` 提供独立测试页的只读 WebSocket 结果流。

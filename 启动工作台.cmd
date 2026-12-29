@@ -6,6 +6,9 @@ if not exist "node_modules\@earendil-works\pi-coding-agent" (
   call npm.cmd ci --omit=dev --ignore-scripts --no-audit --no-fund
   if errorlevel 1 goto fail
 )
+if not exist "node_modules\electron\dist\electron.exe" (
+  if exist "node_modules\electron\install.js" node "node_modules\electron\install.js"
+)
 if not exist ".venv\Scripts\python.exe" (
   py -3.12 -m venv .venv
   if errorlevel 1 goto fail

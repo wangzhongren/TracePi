@@ -62,6 +62,27 @@ export function buildPackagingPrompt({
   const material = scripts.map((s) => ({
     id: s.id,
     purpose: s.purpose || "",
+    panel: s.panel
+      ? {
+          title: s.panel.title,
+          buttons: (s.panel.buttons ?? []).map((b) => ({
+            id: b.id,
+            label: b.label,
+            ...(b.description ? { description: b.description } : {}),
+            ...(b.input
+              ? {
+                  input: {
+                    label: b.input.label,
+                    ...(b.input.placeholder ? { placeholder: b.input.placeholder } : {}),
+                    ...(b.input.default ? { default: b.input.default } : {}),
+                    required: b.input.required !== false,
+                    multiline: b.input.multiline === true,
+                  },
+                }
+              : {}),
+          })),
+        }
+      : undefined,
     source: s.source,
   }));
   const retry =
@@ -74,7 +95,7 @@ export function buildPackagingPrompt({
 - 只输出一个 <tracepi-hooks> 与 </tracepi-hooks> 标签，标签内是完整可编译的 C++17 源码。不要输出解释文字、Markdown 围栏或额外内容。
 - 不要调用任何工具，不要创建文件；只返回源码文本。
 - 源码必须 #include "tracepi_runtime.hpp"，不得定义 DllMain、main 或导出 TracePi* 函数。
-- 选中的每个脚本都必须被转换：钩子逻辑用 TP_ADD_HOOK + 对应签名 detour 实现，控制面板 handlers 用 TP_ADD_ACTION 实现，send()/日志数据用 tp::HookEvent 或 tp::EmitEvent 回传等价字段。
+- 选中的每个脚本都是已注册的双向控制面板脚本（带触发按钮），必须全部转换：钩子逻辑用 TP_ADD_HOOK + 对应签名 detour 实现；panel.buttons 中的每个操作都转换为 TP_ADD_ACTION（action id 含脚本编号并尽量保留原按钮 id，可用 WebSocket 的 action 命令触发）；如果按钮带 input（需要用户输入文本），生成的 C++ 动作必须从 args 读取输入文本并保持原处理函数对输入参数的使用方式：args 可能是 JSON 字符串，也可能是带 input 字段的对象 {"input":"..."}；send()/日志数据用 tp::HookEvent 或 tp::EmitEvent 回传等价字段，保留原按钮动作与结果字段以便外部识别。
 - 同一目标函数被多个脚本 hook 时合并为一个 detour，并在事件/动作 id 中保留脚本编号。
 - 目标函数用 "模块!导出名"、"模块!#序号" 或 "模块!0xRVA" 表示；不要编造不存在的模块或符号，无法确定的目标在注释中说明。
 - 默认 WebSocket 端口由构建参数设为 ${port}，不要在源码中改端口或运行时文件。

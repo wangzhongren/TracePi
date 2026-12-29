@@ -162,7 +162,14 @@ type Observation = {
   first: Shot;
   last: Shot | null;
 };
-export type ScriptButton = { id: string; label: string };
+export type ScriptButtonInput = {
+  label: string;
+  placeholder?: string;
+  default?: string;
+  required: boolean;
+  multiline: boolean;
+};
+export type ScriptButton = { id: string; label: string; description?: string; input?: ScriptButtonInput };
 export type ScriptPanel = { title: string; description?: string; buttons: ScriptButton[]; registeredAt: string };
 export type InjectedScript = {
   id: string;
@@ -219,7 +226,7 @@ export type ObserverCommand =
   | "stop-close"
   | { cmd: "inject"; id: string; source: string; purpose: string }
   | { cmd: "unload"; id: string }
-  | { cmd: "trigger"; id: string; action: string };
+  | { cmd: "trigger"; id: string; action: string; input?: string };
 export type ScriptInfo = {
   id: string;
   purpose: string;
@@ -232,6 +239,7 @@ export type ScriptInfo = {
   panel?: ScriptPanel;
 };
 const MAX_PANEL_BUTTONS = 12;
+export const MAX_PANEL_INPUT_CHARS = 4000;
 const MAX_SCRIPT_HISTORY = 12;
 
 type CallNote = {
@@ -1445,6 +1453,10 @@ export class Workflow {
     if (!entry || entry.removedAt) throw Error("只能把正在运行的注入脚本注册到控制面板。");
     const clean = (value: unknown, limit: number) =>
       typeof value === "string" ? value.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, limit) : "";
+    const cleanInputText = (value: unknown) =>
+      typeof value === "string"
+        ? value.replace(/\r\n?/g, "\n").replace(/\x00/g, "").slice(0, MAX_PANEL_INPUT_CHARS)
+        : "";
     const title = clean(input?.title, 60);
     if (!title) throw Error("面板标题不能为空（最多 60 个字符）。");
     const description = clean(input?.description, 300);
@@ -1458,7 +1470,33 @@ export class Workflow {
         throw Error("按钮 id 需以字母或下划线开头，只含字母、数字、下划线和连字符（最多 40 个字符）。");
       if (!label || label.length > 30) throw Error("按钮文字应为 1–30 个字符。");
       if (buttons.some((b) => b.id === bid)) throw Error("按钮 id 重复：" + bid);
-      buttons.push({ id: bid, label });
+      const buttonDescription = clean((item as any)?.description, 200);
+      const rawInput = (item as any)?.input;
+      let inputSpec: ScriptButtonInput | undefined;
+      if (rawInput !== undefined && rawInput !== null && rawInput !== false) {
+        if (rawInput === true) inputSpec = { label: "输入内容", required: true, multiline: false };
+        else if (typeof rawInput === "string")
+          inputSpec = { label: clean(rawInput, 30) || "输入内容", required: true, multiline: false };
+        else if (typeof rawInput === "object" && !Array.isArray(rawInput)) {
+          const inputLabel = clean((rawInput as any).label, 30) || "输入内容";
+          const placeholder = clean((rawInput as any).placeholder, 120);
+          const defaultValue = cleanInputText((rawInput as any).default);
+          inputSpec = {
+            label: inputLabel,
+            ...(placeholder ? { placeholder } : {}),
+            ...(defaultValue ? { default: defaultValue } : {}),
+            required: (rawInput as any).required !== false,
+            multiline: (rawInput as any).multiline === true,
+          };
+        } else
+          throw Error("按钮 input 格式无效：应为 { label, placeholder, default, required, multiline } 对象。");
+      }
+      buttons.push({
+        id: bid,
+        label,
+        ...(buttonDescription ? { description: buttonDescription } : {}),
+        ...(inputSpec ? { input: inputSpec } : {}),
+      });
     }
     const panel: ScriptPanel = {
       title,
@@ -1476,8 +1514,8 @@ export class Workflow {
     this.notify(next);
     return { ok: true, id: sid, panel, scripts: this.scriptList(next) };
   }
-  // 点击控制面板按钮：通过 worker 把动作消息 post 给脚本，处理结果作为日志事件流式回传。
-  async triggerScript(id: string, scriptId: string, action: string) {
+  // 执行控制面板操作（可选文本输入）：通过 worker 把动作消息 post 给脚本，处理结果作为日志事件流式回传。
+  async triggerScript(id: string, scriptId: string, action: string, input?: unknown) {
     if (this.busy) throw Error("工作台正忙，请稍后再试。");
     const c = this.read(id);
     if (this.current?.id !== id) throw Error("只能为当前任务触发面板按钮。");
@@ -1487,8 +1525,19 @@ export class Workflow {
     const entry = (c.injections?.scripts ?? []).find((s) => s.id === sid);
     if (!entry || entry.removedAt) throw Error("脚本未在运行，请重新注入并注册面板。");
     const act = String(action ?? "").trim();
-    if (!entry.panel?.buttons?.some((b) => b.id === act)) throw Error("面板按钮不存在。");
-    const after = await this.capture(c, { cmd: "trigger", id: sid, action: act });
+    const button = entry.panel?.buttons?.find((b) => b.id === act);
+    if (!button) throw Error("面板按钮不存在。");
+    let value: string | undefined;
+    if (button.input) {
+      if (input !== undefined && input !== null && typeof input !== "string") throw Error("输入内容必须是文本。");
+      value = typeof input === "string" ? input.replace(/\x00/g, "") : "";
+      if (value.length > MAX_PANEL_INPUT_CHARS) throw Error("输入内容不能超过 " + MAX_PANEL_INPUT_CHARS + " 个字符。");
+      if (button.input.required !== false && !value.trim())
+        throw Error("请输入「" + (button.input.label || "输入内容") + "」后再执行。");
+    }
+    const command: ObserverCommand = { cmd: "trigger", id: sid, action: act };
+    if (button.input && value !== undefined) command.input = value;
+    const after = await this.capture(c, command);
     const wire = this.lastInject;
     if (!wire?.ok)
       throw Error(
@@ -1605,6 +1654,10 @@ export class Workflow {
       const script = allScripts.find((s) => s.id === sid);
       if (!script) throw Error("注入脚本不存在：" + sid);
       if (!script.source?.trim()) throw Error("脚本 " + sid + " 没有可打包的源码。");
+      if (!script.panel)
+        throw Error("只有已注册控制面板且能双向通信的脚本才能转为 MinHook：脚本 " + sid + " 尚未注册控制面板。");
+      if (!script.panel.buttons?.length)
+        throw Error("只有能双向通信的控制面板脚本才能转为 MinHook：脚本 " + sid + " 的控制面板没有触发按钮。");
       selected.push(script);
     }
     const totalChars = selected.reduce((n, s) => n + s.source.length, 0);
@@ -1647,6 +1700,14 @@ export class Workflow {
             injectedAt: s.injectedAt,
             removedAt: s.removedAt,
             error: s.error,
+            panel: s.panel
+              ? {
+                  title: s.panel.title,
+                  description: s.panel.description ?? "",
+                  buttons: s.panel.buttons,
+                  registeredAt: s.panel.registeredAt,
+                }
+              : null,
             source: s.source,
           })),
         },
@@ -2632,7 +2693,17 @@ export function injectionEvidence(c: Case) {
     sample: s.sample,
     events: s.events,
     ...(s.panel
-      ? { panel: { title: s.panel.title, buttons: s.panel.buttons.map((b) => b.id) } }
+      ? {
+          panel: {
+            title: s.panel.title,
+            buttons: s.panel.buttons.map((b) => ({
+              id: b.id,
+              label: b.label,
+              ...(b.description ? { description: b.description } : {}),
+              ...(b.input ? { input: b.input.label, required: b.input.required } : {}),
+            })),
+          },
+        }
       : {}),
     ...(s.error ? { error: s.error } : {}),
   }));
@@ -2652,7 +2723,7 @@ export function injectionEvidence(c: Case) {
         "Frida 会话正在运行，注入已自动开启：主聊天可以编写 Frida JavaScript 程序并通过 frida_inject 注入当前进程，动态获取函数调用、入参、返回值等数据。" +
         "脚本在目标进程内运行，用 send(数据) 回传；注入后立即返回脚本编号，事件实时流式推送到工作台并保存在当前任务，返回不设条数或长度上限；" +
         "可用 action=events 读取全部事件，action=unload 卸载脚本。需要控制面板（顶部「Frida 注入」按钮切换的右侧视图：实时日志与触发按钮）时，参照 templates/frida-panel.js 模板编写脚本，" +
-        "测试通过后用 action=register 注册正在运行的脚本（title、可选 description 与 buttons）。",
+        "测试通过后用 action=register 注册正在运行的脚本（title、可选 description 与 buttons；需要用户输入文本的操作在按钮上声明 input，处理函数第一个参数会收到输入文本）。",
       scripts,
       events,
     };
@@ -2668,6 +2739,7 @@ export function evidence(c: Case) {
   const s = c.sample,
     d = c.dynamic;
   return {
+    caseId: c.id,
     phase: c.phase,
     S1: {
       arch: s.arch,
@@ -2848,10 +2920,31 @@ export function register(
       title: Type.Optional(Type.String({ description: "register：控制面板标题（最多 60 个字符）。" })),
       description: Type.Optional(Type.String({ description: "register：面板说明（最多 300 个字符）。" })),
       buttons: Type.Optional(
-        Type.Array(Type.Object({ id: Type.String(), label: Type.String() }), {
-          description: "register：触发按钮列表，最多 12 个；id 对应脚本模板 handlers 中的函数名，label 为按钮文字。",
-          maxItems: 12,
-        }),
+        Type.Array(
+          Type.Object({
+            id: Type.String(),
+            label: Type.String(),
+            description: Type.Optional(Type.String()),
+            input: Type.Optional(
+              Type.Union([
+                Type.String(),
+                Type.Boolean(),
+                Type.Object({
+                  label: Type.Optional(Type.String()),
+                  placeholder: Type.Optional(Type.String()),
+                  default: Type.Optional(Type.String()),
+                  required: Type.Optional(Type.Boolean()),
+                  multiline: Type.Optional(Type.Boolean()),
+                }),
+              ]),
+            ),
+          }),
+          {
+            description:
+              "register：菜单操作列表，最多 12 个；id 对应脚本模板 handlers 中的函数名，label 为菜单文字，description 为选中后显示的说明（最多 200 字）；需要用户输入文本的操作加 input（{ label, placeholder, default, required, multiline }），处理函数第一个参数会收到输入文本。",
+            maxItems: 12,
+          },
+        ),
       ),
     }),
     async execute(_id, params) {

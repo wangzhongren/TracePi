@@ -956,6 +956,348 @@ rpc.exports = {
 GONE = "目标进程已退出，无法继续观测。"
 
 
+# ---------- 进程窗口枚举与 UI 截图（ctypes + GDI，无额外依赖） ----------
+SHOT_MAX_WINDOWS = 8
+SHOT_MAX_LIST = 64
+SHOT_MAX_SIDE = 16384
+SHOT_MAX_PIXELS = 64_000_000
+
+
+def _shot_int(value, name):
+    if isinstance(value, bool):
+        raise ValueError(f"{name} 参数格式无效。")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return int(text, 0)
+        except Exception:
+            pass
+    raise ValueError(f"{name} 参数格式无效。")
+
+
+def _screenshot_api():
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    # 按显示器 DPI 感知，避免高分屏下窗口坐标和截图尺寸错位。
+    try:
+        ctypes.WinDLL("shcore").SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            user32.SetProcessDPIAware()
+        except Exception:
+            pass
+    user32.IsWindow.argtypes = [ctypes.c_void_p]
+    user32.IsWindow.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [ctypes.c_void_p]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.GetWindowTextW.argtypes = [ctypes.c_void_p, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetClassNameW.argtypes = [ctypes.c_void_p, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+    user32.GetForegroundWindow.restype = ctypes.c_void_p
+    user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.PrintWindow.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
+    user32.PrintWindow.restype = wintypes.BOOL
+    user32.GetDC.argtypes = [ctypes.c_void_p]
+    user32.GetDC.restype = ctypes.c_void_p
+    user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.ReleaseDC.restype = ctypes.c_int
+    gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+    gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+    gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+    gdi32.DeleteDC.restype = wintypes.BOOL
+    gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    gdi32.SelectObject.restype = ctypes.c_void_p
+    gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+    gdi32.DeleteObject.restype = wintypes.BOOL
+    gdi32.BitBlt.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                             ctypes.c_void_p, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+    gdi32.BitBlt.restype = wintypes.BOOL
+    return ctypes, wintypes, user32, gdi32
+
+
+def _enum_process_windows(pid):
+    ctypes, wintypes, user32, _gdi32 = _screenshot_api()
+    found = []
+    foreground = int(user32.GetForegroundWindow() or 0)
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.c_void_p, wintypes.LPARAM)
+
+    def visit(hwnd, _lparam):
+        h = int(hwnd or 0)
+        if not h or not user32.IsWindowVisible(h):
+            return True
+        owner = wintypes.DWORD()
+        if not user32.GetWindowThreadProcessId(h, ctypes.byref(owner)) or owner.value != pid:
+            return True
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(h, ctypes.byref(rect)):
+            return True
+        width = rect.right - rect.left
+        height = rect.bottom - rect.top
+        if width <= 0 or height <= 0:
+            return True
+        title = ctypes.create_unicode_buffer(1024)
+        user32.GetWindowTextW(h, title, 1024)
+        klass = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(h, klass, 256)
+        found.append({
+            "_hwnd": h,
+            "_area": width * height,
+            "hwnd": f"0x{h:X}",
+            "title": title.value,
+            "class": klass.value,
+            "rect": {"left": rect.left, "top": rect.top, "right": rect.right, "bottom": rect.bottom,
+                     "width": width, "height": height},
+            "minimized": bool(user32.IsIconic(h)),
+            "foreground": h == foreground,
+        })
+        return True
+
+    user32.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.EnumWindows(callback_type(visit), 0)
+    found.sort(key=lambda item: (item["minimized"], -item["_area"]))
+    for item in found:
+        item.pop("_hwnd", None)
+        item.pop("_area", None)
+    return found
+
+
+def _write_png(path, bgra, width, height):
+    import struct
+    import zlib
+
+    stride = width * 4
+    raw = bytearray()
+    for y in range(height):
+        row = bgra[y * stride:(y + 1) * stride]
+        rgb = bytearray(width * 3)
+        rgb[0::3] = row[2::4]
+        rgb[1::3] = row[1::4]
+        rgb[2::3] = row[0::4]
+        raw.append(0)
+        raw.extend(rgb)
+
+    def chunk(tag, data):
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+        + chunk(b"IEND", b"")
+    )
+    path.write_bytes(png)
+
+
+def _capture_window(hwnd, restore=False):
+    ctypes, wintypes, user32, gdi32 = _screenshot_api()
+    if not user32.IsWindow(hwnd):
+        raise ValueError("窗口句柄已失效。")
+    restored = False
+    if user32.IsIconic(hwnd):
+        if not restore:
+            raise ValueError("窗口已最小化，无法直接截图；请先恢复窗口，或传入 restore:true 让脚本恢复窗口后截图。")
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        restored = True
+        time.sleep(0.25)
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        raise ValueError("无法读取窗口矩形。")
+    width = rect.right - rect.left
+    height = rect.bottom - rect.top
+    if width <= 0 or height <= 0:
+        raise ValueError("窗口尺寸无效，无法截图。")
+    if width > SHOT_MAX_SIDE or height > SHOT_MAX_SIDE or width * height > SHOT_MAX_PIXELS:
+        raise ValueError(f"窗口尺寸过大（{width}x{height}），超过安全限制。")
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+            ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+            ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+            ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+            ("biClrImportant", wintypes.DWORD),
+        ]
+
+    class BITMAPINFO(ctypes.Structure):
+        _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+    gdi32.CreateDIBSection.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(BITMAPINFO), wintypes.UINT,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, wintypes.DWORD,
+    ]
+    gdi32.CreateDIBSection.restype = ctypes.c_void_p
+
+    screen = user32.GetDC(None)
+    if not screen:
+        raise ValueError("无法获取屏幕设备上下文。")
+    mem = gdi32.CreateCompatibleDC(screen)
+    bitmap = None
+    old = None
+    try:
+        if not mem:
+            raise ValueError("无法创建内存设备上下文。")
+        info = BITMAPINFO()
+        info.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        info.bmiHeader.biWidth = width
+        info.bmiHeader.biHeight = -height  # 负数表示自上而下存储
+        info.bmiHeader.biPlanes = 1
+        info.bmiHeader.biBitCount = 32
+        info.bmiHeader.biCompression = 0  # BI_RGB
+        bits = ctypes.c_void_p()
+        bitmap = gdi32.CreateDIBSection(screen, ctypes.byref(info), 0, ctypes.byref(bits), None, 0)
+        if not bitmap or not bits.value:
+            raise ValueError("无法创建截图位图。")
+        old = gdi32.SelectObject(mem, bitmap)
+        method = "PrintWindow"
+        ok = bool(user32.PrintWindow(hwnd, mem, 2))  # PW_RENDERFULLCONTENT
+        data = ctypes.string_at(bits.value, width * height * 4) if ok else b""
+        blank = (not data) or (not any(data[0::4]) and not any(data[1::4]) and not any(data[2::4]))
+        if not ok or blank:
+            # 回退：从屏幕按窗口矩形 BitBlt（要求窗口可见且不被遮挡；SWP 硬件加速画面可能仍为黑）。
+            method = "BitBlt"
+            ok2 = bool(gdi32.BitBlt(mem, 0, 0, width, height, screen, rect.left, rect.top,
+                                    0x00CC0020 | 0x40000000))
+            if not ok2:
+                raise ValueError("PrintWindow 失败且屏幕回退也失败；窗口可能被隐藏、最小化或位于受保护桌面。")
+            data = ctypes.string_at(bits.value, width * height * 4)
+        return data, width, height, method, restored
+    finally:
+        if old:
+            gdi32.SelectObject(mem, old)
+        if bitmap:
+            gdi32.DeleteObject(bitmap)
+        if mem:
+            gdi32.DeleteDC(mem)
+        user32.ReleaseDC(None, screen)
+
+
+def _shot_output_path(root, opts, pid, hwnd, count):
+    if opts.get("out") not in (None, ""):
+        path = Path(str(opts.get("out")))
+        if path.suffix.lower() != ".png":
+            raise ValueError("out 必须是 .png 文件路径。")
+        if not path.is_absolute():
+            path = root / path
+        if count > 1:
+            path = path.with_name(path.stem + "-0x%x" % hwnd + path.suffix)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+    case = opts.get("case")
+    if case in (None, ""):
+        raise ValueError("需要提供 case（任务 ID）或 out（PNG 输出路径）。")
+    case_id = str(case).strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", case_id):
+        raise ValueError("任务 ID 无效。")
+    folder = root / "cases" / case_id
+    if not folder.is_dir():
+        raise ValueError("找不到任务目录，请确认 case 参数为当前任务 ID。")
+    shots = folder / "screenshots"
+    shots.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S") + "-%03d" % int((time.time() % 1) * 1000)
+    return shots / f"shot-{stamp}-{pid}-0x{hwnd:x}.png"
+
+
+def screenshot_command(opts):
+    pid = _shot_int(opts.get("pid"), "pid")
+    if pid <= 0:
+        raise ValueError("需要提供有效的 pid（目标进程 ID）。")
+    windows = _enum_process_windows(pid)
+    listed = windows[:SHOT_MAX_LIST]
+    base = {
+        "pid": pid,
+        "windows": listed,
+        **({"windowsTruncated": True} if len(windows) > len(listed) else {}),
+        "screenshots": [],
+        "note": "仅截取指定 PID 的可见顶层窗口；最小化、管理员/受保护进程、UAC 安全桌面或独占/硬件加速画面可能失败或全黑。截图是运行时 UI 观察，不能证明内部函数被调用。",
+    }
+    if opts.get("list"):
+        return base
+    if not windows:
+        raise ValueError(f"进程 {pid} 没有可见的顶层窗口（可能已退出、最小化到托盘或窗口属于其他进程）。")
+    hwnd_opt = opts.get("hwnd")
+    title_opt = opts.get("title")
+    if hwnd_opt not in (None, ""):
+        target_hwnd = _shot_int(hwnd_opt, "hwnd")
+        match = next((w for w in windows if w["hwnd"] == f"0x{target_hwnd:X}"), None)
+        if not match:
+            raise ValueError(f"进程 {pid} 没有可见顶层窗口 hwnd=0x{target_hwnd:X}；可先用 list:true 查看窗口列表。")
+        targets = [match]
+    elif title_opt not in (None, ""):
+        query = str(title_opt).strip().lower()
+        if not query:
+            raise ValueError("title 不能为空。")
+        matches = [w for w in windows if query in w["title"].lower()]
+        if not matches:
+            names = "、".join((w["title"] or w["class"])[:40] for w in windows[:8])
+            raise ValueError(f"没有标题包含「{title_opt}」的窗口；现有窗口：{names}")
+        if len(matches) > 1 and not opts.get("all"):
+            picks = "；".join(f"{w['hwnd']} {w['title'][:40]}" for w in matches[:6])
+            raise ValueError(f"有 {len(matches)} 个窗口匹配标题，请传 hwnd 或 all:true：{picks}")
+        targets = matches
+    elif opts.get("all"):
+        targets = windows
+    else:
+        targets = [windows[0]]
+    truncated = len(targets) > SHOT_MAX_WINDOWS
+    targets = targets[:SHOT_MAX_WINDOWS]
+    root = Path(__file__).resolve().parent
+    case_provided = opts.get("case") not in (None, "") or opts.get("out") not in (None, "")
+    restore = bool(opts.get("restore"))
+    created = []
+    errors = []
+    for target in targets:
+        hwnd = int(target["hwnd"], 16)
+        try:
+            if not restore and target.get("minimized"):
+                raise ValueError("窗口已最小化，无法直接截图；请先恢复窗口或传入 restore:true。")
+            if not case_provided:
+                _shot_output_path(root, opts, pid, hwnd, len(targets))
+            path = _shot_output_path(root, opts, pid, hwnd, len(targets))
+            data, width, height, method, restored = _capture_window(hwnd, restore=restore)
+            _write_png(path, data, width, height)
+            try:
+                shown = path.resolve().relative_to(root).as_posix()
+            except ValueError:
+                shown = str(path.resolve())
+            created.append({
+                "file": shown,
+                "hwnd": target["hwnd"],
+                "title": target["title"],
+                "class": target["class"],
+                "width": width,
+                "height": height,
+                "bytes": path.stat().st_size,
+                "method": method,
+                **({"restored": True} if restored else {}),
+            })
+        except Exception as err:
+            errors.append({"hwnd": target["hwnd"], "title": target["title"], "error": str(err)})
+    if not created:
+        detail = errors[0]["error"] if errors else "未截取到窗口"
+        raise ValueError(detail)
+    result = {**base, "screenshots": created}
+    if errors:
+        result["errors"] = errors
+    if truncated:
+        result["truncated"] = True
+    return result
+
+
 def observe(path, sha, expected, attach_pid=None, base_count=1):
     if sha != expected:
         raise ValueError("样本已更改，请重新进行静态分析。")
@@ -1061,11 +1403,19 @@ def observe(path, sha, expected, attach_pid=None, base_count=1):
             action = command.get("action")
             if not sid or not isinstance(action, str) or not action.strip():
                 return dict(cmd="trigger", id=sid, ok=False, error="缺少按钮动作。")
+            input_value = command.get("input")
+            if input_value is not None and not isinstance(input_value, str):
+                return dict(cmd="trigger", id=sid, ok=False, error="按钮输入必须是文本。")
+            if isinstance(input_value, str) and len(input_value) > 4000:
+                return dict(cmd="trigger", id=sid, ok=False, error="输入内容不能超过 4000 个字符。")
             entry = scripts.get(sid)
             if not entry or not entry["active"]:
                 return dict(cmd="trigger", id=sid, ok=False, error="脚本未在运行。")
             try:
-                entry["script"].post({"type": "action", "action": action})
+                payload = {"type": "action", "action": action}
+                if input_value is not None:
+                    payload["args"] = input_value
+                entry["script"].post(payload)
             except Exception as err:
                 return dict(cmd="trigger", id=sid, ok=False,
                             error=(type(err).__name__ + " · " + str(err))[:400])
@@ -1226,6 +1576,14 @@ def main():
     command = sys.argv[1]
     if command == "pick":
         return pick()
+    if command == "shot":
+        try:
+            opts = json.loads(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else {}
+        except Exception:
+            raise ValueError("截图参数格式无效。")
+        if not isinstance(opts, dict):
+            raise ValueError("截图参数格式无效。")
+        return screenshot_command(opts)
     path, sha, size = read_target(sys.argv[2])
     if command == "static":
         return inspect(path, sha, size)

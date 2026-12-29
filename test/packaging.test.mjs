@@ -48,6 +48,20 @@ function makeInjectScript() {
     sample: 1,
     injectedAt: new Date().toISOString(),
     events: 0,
+    panel: {
+      title: "Sleep 控制面板",
+      description: "记录并查询 Sleep 调用",
+      buttons: [
+        { id: "status", label: "读取状态", description: "返回当前状态" },
+        {
+          id: "send",
+          label: "发送文本",
+          description: "向目标发送文本",
+          input: { label: "文本内容", placeholder: "输入要发送的文本", required: true, multiline: true },
+        },
+      ],
+      registeredAt: new Date().toISOString(),
+    },
   };
 }
 function seedCase(flow, opts = {}) {
@@ -232,6 +246,22 @@ test("extractHooksSource reads tagged and fenced model output", () => {
   assert.equal(extractHooksSource("没有源码"), "");
 });
 
+test("only bidirectional control-panel scripts can be converted to MinHook", async () => {
+  const flow = new Workflow(join(temp, "eligibility"));
+  const agent = {
+    model: "fixture/openai",
+    async ask() {
+      throw Error("不应调用模型");
+    },
+  };
+  const plain = seedCase(flow);
+  plain.injections.scripts = [{ ...makeInjectScript(), id: "f1", panel: undefined }];
+  await assert.rejects(flow.startPackaging(plain.id, { scripts: ["f1"] }, agent), /控制面板/);
+  plain.injections.scripts = [{ ...makeInjectScript(), id: "f1", panel: { title: "仅日志", buttons: [], registeredAt: new Date().toISOString() } }];
+  await assert.rejects(flow.startPackaging(plain.id, { scripts: ["f1"] }, agent), /触发按钮|双向/);
+  assert.equal(flow.current.packaging, undefined);
+});
+
 test("packaging session converts selected scripts, retries after compile errors and produces a real DLL", async () => {
   const flow = new Workflow(join(temp, "flow"));
   const c = seedCase(flow);
@@ -269,6 +299,10 @@ test("packaging session converts selected scripts, retries after compile errors 
   assert.equal(retry.prompts.length, 2);
   assert.ok(retry.prompts[0].prompt.includes("记录 Sleep 调用的毫秒参数"));
   assert.ok(retry.prompts[0].prompt.includes("KERNEL32.dll!Sleep"));
+  assert.ok(retry.prompts[0].prompt.includes("Sleep 控制面板"));
+  assert.ok(retry.prompts[0].prompt.includes("\"id\": \"status\""));
+  assert.ok(retry.prompts[0].prompt.includes("文本内容"), "面板按钮的输入声明应交给打包提示词");
+  assert.ok(retry.prompts[0].prompt.includes("从 args 读取输入文本"));
   assert.ok(retry.prompts[1].prompt.includes("上一次生成未通过编译"));
   assert.ok(retry.prompts[1].prompt.includes("tracepi_runtime.hpp"));
   assert.equal(done.packaging.dllFile, "TracePiHooks.dll");
@@ -286,6 +320,12 @@ test("packaging session converts selected scripts, retries after compile errors 
   const scriptManifest = JSON.parse(readFileSync(join(pkgDir, "scripts.json"), "utf8"));
   assert.equal(scriptManifest.scripts.length, 1);
   assert.ok(scriptManifest.scripts[0].source.includes("Interceptor.attach"));
+  assert.equal(scriptManifest.scripts[0].panel.title, "Sleep 控制面板");
+  assert.equal(scriptManifest.scripts[0].panel.buttons[0].id, "status");
+  assert.equal(scriptManifest.scripts[0].panel.buttons[0].description, "返回当前状态");
+  assert.equal(scriptManifest.scripts[0].panel.buttons[1].input.label, "文本内容");
+  assert.equal(scriptManifest.scripts[0].panel.buttons[1].input.required, true);
+  assert.equal(scriptManifest.scripts[0].panel.buttons[1].input.multiline, true);
   const pkgChat = done.chat.filter((t) => t.assistant === "inject" && t.action === "package");
   assert.equal(pkgChat.length, 1);
   assert.equal(pkgChat[0].source, "打包会话");
