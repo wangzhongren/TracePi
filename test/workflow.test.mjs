@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { Workflow, root, demo, compare, evidence, renderReport, spawnFailure } from "../.pi/extensions/reverse.ts";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/compat";
+import { ModelSettings } from "../models.mjs";
 
 mkdirSync(join(root, ".local"), { recursive: true });
 const temp = mkdtempSync(join(root, ".local", "test-"));
@@ -562,6 +563,106 @@ test("Pi agent exposes shell and file tools: write, read and powershell round tr
     assert.equal(readFileSync(file, "utf8"), "alpha\nbeta\n");
     assert.ok(seen.some((t) => t.includes("alpha")), "read 工具结果应回传给模型");
     assert.ok(seen.some((t) => t.includes("shell-ok")), "powershell 工具结果应回传给模型");
+  } finally {
+    pi.session.dispose();
+  }
+});
+
+test("Pi context keeps only the current evidence brief and reads full injection events on demand", async () => {
+  const flow = new Workflow(join(temp, "brief-ai"));
+  const pi = await createPi(flow, new ModelSettings(join(temp, "brief-ai-settings")));
+  try {
+    const base = await flow.analyze(demo);
+    const c = {
+      ...base,
+      phase: "observing",
+      dynamic: {
+        mode: "spawn",
+        interactive: true,
+        status: "running",
+        samples: 1,
+        sha: base.sample.sha,
+        first: { arch: base.sample.arch, image: base.sample.image, modules: ["Demo.exe"] },
+        last: { arch: base.sample.arch, image: base.sample.image, modules: ["Demo.exe"] },
+        modulesSeen: ["Demo.exe"],
+      },
+      injections: {
+        scripts: [
+          { id: "p1", purpose: "长事件测试", source: "send(1);", sample: 1, injectedAt: new Date().toISOString(), events: 2 },
+        ],
+        events: [
+          { script: "p1", type: "send", sample: 1, at: 1, data: "HEAD_" + "Z".repeat(600) + "HIDDEN_TAIL_MARKER" },
+          { script: "p1", type: "send", sample: 2, at: 2, data: "second-event" },
+        ],
+      },
+    };
+    flow.current = c;
+    const model = pi.models.find((n) => n.startsWith("openai/"));
+    assert.ok(model);
+    const requests = [];
+    let turns = 0;
+    pi.session.modelRuntime.streamSimple = (m, context) => {
+      const stream = createAssistantMessageEventStream();
+      turns++;
+      requests.push(context.messages);
+      const tool = turns === 1;
+      const message = {
+        role: "assistant",
+        api: m.api,
+        provider: m.provider,
+        model: m.id,
+        timestamp: Date.now(),
+        stopReason: tool ? "toolUse" : "stop",
+        usage: {
+          input: 1,
+          output: 1,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 2,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        content: tool
+          ? [
+              {
+                type: "toolCall",
+                id: "evidence_page_1",
+                name: "reverse_evidence",
+                arguments: { injectionEvents: { script: "p1", offset: 0, limit: 1 } },
+              },
+            ]
+          : [{ type: "text", text: turns === 2 ? "第一轮回答" : "第二轮回答" }],
+      };
+      stream.push({ type: "start", partial: message });
+      stream.push({ type: "done", reason: message.stopReason, message });
+      stream.end();
+      return stream;
+    };
+    assert.equal(await pi.ask(c, "第一轮问题", model), "第一轮回答");
+    assert.equal(await pi.ask(c, "第二轮问题", model), "第二轮回答");
+    assert.equal(turns, 3);
+    const firstText = JSON.stringify(requests[0]);
+    assert.ok(firstText.length < 120000, "first request length=" + firstText.length);
+    assert.match(firstText, /eventsHint/);
+    assert.ok(!firstText.includes("HIDDEN_TAIL_MARKER"), "预览不应包含被截断的长事件尾部");
+    const toolResult = requests[1].find((m) => m.role === "toolResult");
+    assert.ok(toolResult, "应把 reverse_evidence 的分页结果回传给模型");
+    const page = JSON.parse(toolResult.content[0].text);
+    assert.equal(page.injection.total, 2);
+    assert.equal(page.injection.offset, 0);
+    assert.equal(page.injection.limit, 1);
+    assert.equal(page.injection.hasMore, true);
+    assert.equal(page.injection.events.length, 1);
+    assert.match(page.injection.events[0].data, /HIDDEN_TAIL_MARKER/, "按需分页读取应返回完整事件内容");
+    const secondUsers = requests[2].filter((m) => m.role === "user");
+    const oldUser = secondUsers.find((m) => JSON.stringify(m).includes("第一轮问题"));
+    const newUser = secondUsers.find((m) => JSON.stringify(m).includes("第二轮问题"));
+    assert.ok(oldUser && newUser, "历史用户消息和当前用户消息都应存在");
+    const oldText = JSON.stringify(oldUser);
+    const newText = JSON.stringify(newUser);
+    assert.match(oldText, /历史证据摘要已省略/);
+    assert.ok(!oldText.includes("eventsHint"), "历史用户消息不应再次携带证据摘要");
+    assert.match(newText, /eventsHint/);
+    assert.ok(!newText.includes("HIDDEN_TAIL_MARKER"));
   } finally {
     pi.session.dispose();
   }

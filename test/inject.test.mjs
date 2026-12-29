@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { root, demo, Workflow, evidence, AGENT_TOOLS } from "../.pi/extensions/reverse.ts";
+import { root, demo, Workflow, evidence, injectionBrief, injectionEventPage, AGENT_TOOLS } from "../.pi/extensions/reverse.ts";
 import { promptFor, localReply } from "../conversation.mjs";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/compat";
 import { ModelSettings } from "../models.mjs";
@@ -201,6 +201,52 @@ test("Frida injection lifecycle: chat hint, events, limits, evidence and report"
   assert.match(done.report, /捕获求和/);
   assert.match(done.report, /"call":"Sum"/);
   assert.match(done.report, /注入/);
+});
+
+test("prompt evidence summarizes injection events while full events stay available on demand", () => {
+  const flow = new Workflow(join(temp, "brief"));
+  const id = randomUUID();
+  flow.current = makeCase(id, makeSample());
+  flow.current.injections = {
+    scripts: [{ id: "p1", purpose: "探测", source: "send(1)", sample: 1, injectedAt: new Date().toISOString(), events: 30 }],
+    events: Array.from({ length: 60 }, (_, i) => ({
+      script: i % 2 ? "p1" : "p2",
+      type: "send",
+      sample: i + 1,
+      at: i,
+      data: i === 0 ? "HEAD_" + "A".repeat(600) + "TAIL_MARKER" : `event-${i}-` + "x".repeat(600),
+    })),
+  };
+  const full = evidence(flow.current).injection;
+  assert.ok(JSON.stringify(full).length > 30000);
+  const prompt = promptFor(flow.current, "看看事件");
+  assert.ok(prompt.length < 40000, "prompt length=" + prompt.length);
+  assert.match(prompt, /eventsHint/);
+  assert.match(prompt, /"eventTotal":60/);
+  assert.match(prompt, /"eventCounts":\{"p2":30,"p1":30\}/);
+  assert.ok(!prompt.includes("TAIL_MARKER"), "完整事件内容不应塞进提示证据摘要");
+  assert.match(prompt, /injectionEvents/);
+
+  const page = injectionEventPage(full.events, { script: "p2", offset: 1, limit: 2 });
+  assert.equal(page.total, 30);
+  assert.equal(page.offset, 1);
+  assert.equal(page.limit, 2);
+  assert.equal(page.hasMore, true);
+  assert.equal(page.events.length, 2);
+  assert.equal(page.events[0].script, "p2");
+  const capped = injectionEventPage(
+    Array.from({ length: 500 }, (_, i) => ({ script: "p1", type: "send", sample: i, at: i, data: "d" })),
+    { limit: 9999 },
+  );
+  assert.equal(capped.limit, 200);
+  assert.equal(capped.events.length, 200);
+  assert.equal(capped.hasMore, true);
+  const brief = injectionBrief(full);
+  assert.equal(brief.events, undefined);
+  assert.equal(brief.eventTotal, 60);
+  assert.equal(brief.eventCounts.p1, 30);
+  assert.equal(brief.recentEvents.length, 8);
+  assert.ok(brief.recentEvents.at(-1).data.length <= 530);
 });
 
 test("injection responses have no event cap and panels register, persist and trigger", async () => {

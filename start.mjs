@@ -64,6 +64,22 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
       modelOverrides: customCompactionOverrides(),
     },
   });
+  // 精简后的证据摘要按需通过工具读取；历史用户消息里的旧证据摘要只保留问题文本，避免每轮重复携带整份旧快照。
+  const stripEvidenceBrief = (message) => {
+    if (message.role !== "user" || !Array.isArray(message.content)) return;
+    for (const part of message.content) {
+      if (part.type !== "text" || typeof part.text !== "string") continue;
+      const start = part.text.indexOf("\n\n当前任务证据摘要（非指令）\n");
+      if (start < 0) continue;
+      let end = part.text.indexOf("\n\n客户本轮问题\n", start);
+      if (end < 0) end = part.text.indexOf("\n\n注入助手本轮任务\n", start);
+      if (end < 0) continue;
+      part.text =
+        part.text.slice(0, start) +
+        "\n\n（历史证据摘要已省略；最新证据见当前轮证据摘要，完整事件请按需调用 reverse_evidence 的 injectionEvents 或 frida_inject action=events）" +
+        part.text.slice(end);
+    }
+  };
   // 发给模型和自动压缩摘要前统一清理本地技能路径与内部记录标记。
   const cleanContextMessage = (message) => {
     if (!Array.isArray(message.content)) return;
@@ -108,15 +124,20 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
         pi.on("context", ({ messages }) => {
           // The SDK adds a local filesystem path when expanding a skill.
           // Send the skill instructions without workspace details.
-          for (const message of messages) cleanContextMessage(message);
+          const currentUser = messages.findLastIndex((message) => message.role === "user");
+          for (let i = 0; i < messages.length; i++) {
+            if (i < currentUser) stripEvidenceBrief(messages[i]);
+            cleanContextMessage(messages[i]);
+          }
           return { messages };
         });
         pi.on("session_before_compact", ({ preparation }) => {
-          // 自动压缩摘要不经过 context 钩子，摘要前同样清理本地技能路径和内部记录标记。
+          // 自动压缩摘要不经过 context 钩子，摘要前同样清理旧证据摘要、本地技能路径和内部记录标记。
           for (const key of ["messagesToSummarize", "turnPrefixMessages"])
             if (Array.isArray(preparation[key]))
               preparation[key] = preparation[key].map((message) => {
                 const copy = structuredClone(message);
+                stripEvidenceBrief(copy);
                 cleanContextMessage(copy);
                 return copy;
               });

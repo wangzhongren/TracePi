@@ -2721,8 +2721,8 @@ export function injectionEvidence(c: Case) {
       tool: "frida_inject",
       note:
         "Frida 会话正在运行，注入已自动开启：主聊天可以编写 Frida JavaScript 程序并通过 frida_inject 注入当前进程，动态获取函数调用、入参、返回值等数据。" +
-        "脚本在目标进程内运行，用 send(数据) 回传；注入后立即返回脚本编号，事件实时流式推送到工作台并保存在当前任务，返回不设条数或长度上限；" +
-        "可用 action=events 读取全部事件，action=unload 卸载脚本。需要控制面板（顶部「Frida 注入」按钮切换的右侧视图：实时日志与触发按钮）时，参照 templates/frida-panel.js 模板编写脚本，" +
+        "脚本在目标进程内运行，用 send(数据) 回传；注入后立即返回脚本编号，事件实时流式推送到工作台并保存在当前任务，保存不设条数或长度上限；" +
+        "当前轮证据摘要只带事件统计与最近 8 条预览，完整事件可用 action=events（id/offset/limit）或 reverse_evidence 的 injectionEvents 按脚本分页读取；action=unload 卸载脚本。需要控制面板（顶部「Frida 注入」按钮切换的右侧视图：实时日志与触发按钮）时，参照 templates/frida-panel.js 模板编写脚本，" +
         "测试通过后用 action=register 注册正在运行的脚本（title、可选 description 与 buttons；需要用户输入文本的操作在按钮上声明 input，处理函数第一个参数会收到输入文本）。",
       scripts,
       events,
@@ -2733,6 +2733,53 @@ export function injectionEvidence(c: Case) {
     note: "Frida 观测已结束，不能再注入脚本或获取新事件，只能引用已采集的事件。",
     scripts,
     events,
+  };
+}
+// 发给模型的精简注入概览：完整事件保存在任务里，由模型按脚本分页按需读取。
+export function injectionBrief(info: ReturnType<typeof injectionEvidence>) {
+  if (!info) return undefined;
+  const { events: rawEvents, ...rest } = info;
+  const events = Array.isArray(rawEvents) ? rawEvents : [];
+  const eventCounts: Record<string, number> = {};
+  for (const e of events) eventCounts[e.script] = (eventCounts[e.script] ?? 0) + 1;
+  const recent = events.slice(-8).map((e) => ({
+    script: e.script,
+    type: e.type,
+    sample: e.sample,
+    at: e.at,
+    data: typeof e.data === "string" && e.data.length > 500 ? e.data.slice(0, 500) + "…（已截断，完整内容按需读取）" : e.data,
+  }));
+  return {
+    ...rest,
+    eventTotal: events.length,
+    eventCounts,
+    recentEvents: recent,
+    eventsHint:
+      "事件共 " +
+      events.length +
+      " 条，这里只展示最近 " +
+      recent.length +
+      " 条预览（每条最多 500 字符）。完整事件请按需读取：reverse_evidence 传 injectionEvents:{script?,offset?,limit?}（默认 50 条，最多 200），或 frida_inject action=events 并传 id/offset/limit 分页。",
+  };
+}
+export function injectionEventPage(
+  events: readonly { script: string; type: string; sample: number; at: number; data: string }[],
+  options: { script?: unknown; offset?: unknown; limit?: unknown } = {},
+) {
+  const script = typeof options.script === "string" ? options.script.trim() : "";
+  const filtered = script ? events.filter((e) => e.script === script) : events;
+  const rawOffset = typeof options.offset === "number" && Number.isFinite(options.offset) ? Math.floor(options.offset) : 0;
+  const offset = Math.max(0, rawOffset);
+  const rawLimit = typeof options.limit === "number" && Number.isFinite(options.limit) ? Math.floor(options.limit) : 50;
+  const limit = Math.min(200, Math.max(1, rawLimit));
+  const page = filtered.slice(offset, offset + limit);
+  return {
+    script: script || undefined,
+    total: filtered.length,
+    offset,
+    limit,
+    hasMore: offset + page.length < filtered.length,
+    events: page,
   };
 }
 export function evidence(c: Case) {
@@ -2883,16 +2930,36 @@ export function register(
     name: "reverse_evidence",
     label: "当前分析证据",
     description:
-      "获取当前任务最新证据。静态研究（PE/编译信息、字符串、函数、反汇编、交叉引用、同目录 DLL）通过 shell 调用 worker.py 的 peinfo/strings/functions/disasm/xrefs 命令完成；injection.available 为 true 时表示 Frida 正在运行，可编写程序通过 frida_inject 注入并调试、验证运行时数据。可用 next 建议界面操作，只展示给用户选择，不执行操作。",
+      "获取当前任务最新证据。静态研究（PE/编译信息、字符串、函数、反汇编、交叉引用、同目录 DLL）通过 shell 调用 worker.py 的 peinfo/strings/functions/disasm/xrefs 命令完成；injection.available 为 true 时表示 Frida 正在运行，可编写程序通过 frida_inject 注入并调试、验证运行时数据。injection 只带事件统计和最近几条预览；需要完整事件时传 injectionEvents（按脚本与 offset/limit 分页读取，每页默认 50 条、最多 200 条）。可用 next 建议界面操作，只展示给用户选择，不执行操作。",
     parameters: Type.Object({
       next: Type.Optional(
         Type.Union(["static", "run", "dynamic", "report", "export", "pick"].map((v) => Type.Literal(v))),
+      ),
+      injectionEvents: Type.Optional(
+        Type.Object(
+          {
+            script: Type.Optional(Type.String({ description: "只读取指定脚本编号的注入事件，如 p67。" })),
+            offset: Type.Optional(Type.Integer({ minimum: 0, description: "起始事件下标，默认 0。" })),
+            limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "返回条数，默认 50，最多 200。" })),
+          },
+          { description: "按需读取完整注入事件；不传时只返回事件统计与最近 8 条预览。" },
+        ),
       ),
     }),
     async execute(_id, params) {
       const c = selection();
       if (params.next) suggest?.(params.next);
-      const result = c ? evidence(c) : { status: "请先用 /reverse 打开样本。" };
+      if (!c) return toolText({ status: "请先用 /reverse 打开样本。" });
+      const result: any = evidence(c);
+      if (result.injection) {
+        result.injection = injectionBrief(result.injection);
+        if (params.injectionEvents) {
+          Object.assign(
+            result.injection,
+            injectionEventPage(c.injections?.events ?? [], params.injectionEvents),
+          );
+        }
+      }
       return toolText(result);
     },
   });
@@ -2900,16 +2967,16 @@ export function register(
     name: "frida_inject",
     label: "注入 Frida 脚本",
     description:
-      "Frida 观测运行中（聊天框下方「Frida」开关已打开）时，把 AI 编写的 Frida JavaScript 程序注入当前进程。事件通过流式通道实时推送并保存在当前任务，接口不设返回条数或长度上限。" +
+      "Frida 观测运行中（聊天框下方「Frida」开关已打开）时，把 AI 编写的 Frida JavaScript 程序注入当前进程。事件通过流式通道实时推送并保存在当前任务，保存不设返回条数或长度上限。" +
       "action=inject 需要 script（最多 20000 字符，同时运行的脚本数量不限），注入后立即返回脚本编号（如 p1），send() 回传的数据随后实时到达；" +
-      "action=events 读取该脚本的全部事件（可用 id 过滤）；action=unload 需要 id 卸载脚本；action=list 查看脚本；" +
+      "action=events 分页读取事件（可用 id 过滤脚本，offset 指定起点，limit 指定条数，默认 50 条、最多 200 条）；action=unload 需要 id 卸载脚本；action=list 查看脚本；" +
       "action=register 把正在运行的脚本注册为「Frida 注入」视图的控制面板：需要 id（脚本编号）、title（面板标题）、可选 description 与 buttons（[{id, label}]，id 对应模板 handlers 中的函数名，用户点击按钮时执行该函数并把结果作为日志回传）。" +
       "控制面板脚本模板见 templates/frida-panel.js。injection.available 为 false（Frida 未运行或观测已结束）时不能注入。",
     parameters: Type.Object({
       action: Type.Optional(
         Type.Union(
           ["inject", "events", "unload", "list", "register"].map((v) => Type.Literal(v)),
-          { description: "inject 注入（事件流式回传）；events 读取全部事件；unload 卸载；list 查看脚本；register 注册控制面板。" },
+          { description: "inject 注入（事件流式回传）；events 分页读取事件；unload 卸载；list 查看脚本；register 注册控制面板。" },
         ),
       ),
       script: Type.Optional(
@@ -2917,6 +2984,8 @@ export function register(
       ),
       purpose: Type.Optional(Type.String({ description: "脚本用途的简短说明。" })),
       id: Type.Optional(Type.String({ description: "脚本编号（如 p1），用于 events 过滤、unload 或 register。" })),
+      offset: Type.Optional(Type.Integer({ minimum: 0, description: "events：起始事件下标，默认 0。" })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "events：返回条数，默认 50，最多 200。" })),
       title: Type.Optional(Type.String({ description: "register：控制面板标题（最多 60 个字符）。" })),
       description: Type.Optional(Type.String({ description: "register：面板说明（最多 300 个字符）。" })),
       buttons: Type.Optional(
@@ -2978,7 +3047,9 @@ export function register(
           if (!params.id) return toolText({ ok: false, error: "卸载脚本需要 id 参数。" });
           return toolText(await flow.unloadScript(c.id, params.id));
         }
-        return toolText(await flow.readInjections(c.id, params.id));
+        const read = await flow.readInjections(c.id, params.id);
+        const page = injectionEventPage(read.events ?? [], { offset: params.offset, limit: params.limit });
+        return toolText({ ...read, ...page });
       } catch (e) {
         return toolText({ ok: false, error: e instanceof Error ? e.message : String(e) });
       }

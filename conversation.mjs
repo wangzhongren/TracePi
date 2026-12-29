@@ -1,4 +1,4 @@
-import { compare, evidence } from "./.pi/extensions/reverse.ts";
+import { compare, evidence, injectionBrief } from "./.pi/extensions/reverse.ts";
 import { recordingPrompt } from "./recorder.mjs";
 import { ruleView, watchSummary, watchBrief } from "./watch.ts";
 
@@ -59,7 +59,7 @@ export function promptFor(c, question, mode = "chat", assistant = "analysis") {
         image: e.D1.image,
         latestModules: e.D2?.modules.slice(0, 64),
       },
-      injection: e.injection,
+      injection: injectionBrief(e.injection),
       packaging: e.packaging,
       error: e.error,
     };
@@ -94,7 +94,7 @@ export function promptFor(c, question, mode = "chat", assistant = "analysis") {
     reportReady: !!c.report,
     review: c.review,
     watch: (c.watches ?? []).length ? watchBrief(c) : undefined,
-    injection: e.injection,
+    injection: injectionBrief(e.injection),
     tests: e.tests,
     error: e.error,
   };
