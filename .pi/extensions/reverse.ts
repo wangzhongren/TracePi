@@ -6,6 +6,45 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync, renameSync, readFileSync, readdirSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  activeWatch,
+  pendingWatch,
+  newWatch,
+  activatePending,
+  ingestSnapshot,
+  interruptActive,
+  cloneWatches,
+  addRuleRevision,
+  validEvidenceRefs,
+  watchSummary,
+  watchBrief,
+  watchReportMarkdown,
+  featureWatchMarkdown,
+  featureWatches,
+  ruleView,
+  cleanWatchName,
+  endReasonLabels,
+  type Watch,
+  type WatchEndReason,
+  type WatchAssessment,
+  type Rule,
+  type RuleRevision,
+  type IdleLog,
+} from "../../watch.ts";
+import {
+  testReadiness,
+  validateCandidates,
+  parseCandidateAnswer,
+  localCandidates,
+  evaluateCandidates,
+  reviewFeatures,
+  testingPrompt,
+  structuredRecord,
+  testsMarkdown,
+  type TestRun,
+  type TestCandidate,
+} from "../../testing.ts";
+import { buildDll, runRunner, sameEngineResults, mergeDllResults, dllCandidates, findCompiler } from "../../dllgen.ts";
 
 export const root = fileURLToPath(new URL("../../", import.meta.url));
 export const demo = join(root, "demo", "TraceSample.exe");
@@ -101,7 +140,8 @@ type CallNote = {
   recordedAt: string;
 };
 type FeatureDoc = {
-  source?: "AI 整理" | "本地整理";
+  source?: "AI 整理" | "本地整理" | "功能观察";
+  featureId?: string;
   protectedFields?: string[];
   observation?: { sample: number; modules: number };
   name: string;
@@ -114,6 +154,28 @@ type FeatureDoc = {
   actual: string;
   notes: string;
   updatedAt: string;
+};
+type AutoReview = {
+  enabled: boolean;
+  model?: string;
+  modelKey?: string;
+  requests: number;
+  lastAt?: string;
+  lastError?: string;
+};
+type DllInfo = {
+  ok: boolean;
+  at: string;
+  dir: string;
+  dll?: string;
+  runner?: string;
+  dllSha?: string;
+  dllBytes?: number;
+  runnerSha?: string;
+  runnerBytes?: number;
+  compiler?: string;
+  output?: string;
+  error?: string;
 };
 type Case = {
   features?: FeatureDoc[];
@@ -128,6 +190,11 @@ type Case = {
   error?: string;
   report?: string;
   review?: { goal: string; model: string; plan?: string; conclusion?: string };
+  watches?: Watch[];
+  idle?: IdleLog;
+  autoReview?: AutoReview;
+  tests?: TestRun;
+  dll?: DllInfo;
   chat?: {
     q: string;
     a: string;
@@ -241,7 +308,14 @@ export function featureMarkdown(c: Case, index?: number) {
       "",
       "更新时间 " + f.updatedAt,
       "",
-      ...(f.source ? ["来源　" + f.source + " · 依据对话归纳，需结合原始记录核对。", ""] : []),
+      ...(f.source
+        ? [
+            "来源　" +
+              f.source +
+              (f.source === "功能观察" ? " · 由对话目标创建的观察文档，待补充字段。" : " · 依据对话归纳，需结合原始记录核对。"),
+            "",
+          ]
+        : []),
       ...(f.observation
         ? [`最近整理时参考第 ${f.observation.sample} 次采样，共 ${f.observation.modules} 个模块。`, ""]
         : []),
@@ -265,6 +339,8 @@ export function featureMarkdown(c: Case, index?: number) {
         "",
       );
     }
+    const watches = featureWatches(c, f, f.featureId);
+    if (watches.length) lines.push(...featureWatchMarkdown(c, watches), "");
   }
   return lines.join("\n");
 }
@@ -427,12 +503,14 @@ export function renderReport(c: Case) {
       );
     }
   } else lines.push("失败原因　" + md(c.error!));
+  if (c.watches?.length) lines.push("", watchReportMarkdown(c));
   if (c.features?.length) lines.push("", featureMarkdown(c));
+  if (c.tests) lines.push("", testsMarkdown(c));
   lines.push(
     "",
     "## 覆盖范围与限制",
     "",
-    "本次分析覆盖 PE 结构、普通导入和模块快照，每次最多记录 512 个模块。报告对照首次和最后一次有效快照，可能漏掉期间短暂加载的模块。观测器与系统依赖均可能引入额外模块。模块已加载不能证明某函数已执行。",
+    "本次分析覆盖 PE 结构、普通导入和模块快照，每次最多记录 512 个模块。报告对照首次和最后一次有效快照，可能漏掉期间短暂加载的模块。观测器与系统依赖均可能引入额外模块。模块已加载不能证明某函数已执行。功能观察只反映相邻采样时刻的模块列表差异，属于时间相关、待验证的线索；测试结果只针对本记录计算，不重新启动目标程序，也不代表目标程序的普遍行为。",
     "",
   );
   return lines.join("\n");
@@ -475,6 +553,12 @@ export class Workflow {
       renameSync(dest + ".tmp", dest);
     }
   }
+  // Replace the active in-memory record and persist it atomically.
+  private replace(next: Case, includeReport = false) {
+    this.current = next;
+    this.save(next, includeReport);
+    return next;
+  }
   read(id: string): Case {
     if (this.current?.id === id) return this.current;
     if (!/^[0-9a-f-]{36}$/.test(id)) throw Error("无效任务");
@@ -484,6 +568,9 @@ export class Workflow {
     if (record.phase === "observing") {
       record.phase = "ended";
       if (record.dynamic) record.dynamic.status = "disconnected";
+      record.watches = interruptActive(record, new Date().toISOString());
+      if (record.autoReview?.enabled)
+        record.autoReview = { ...record.autoReview, enabled: false, lastError: "服务重启或重新读取，自动研判已停止。" };
     }
     return record;
   }
@@ -521,6 +608,7 @@ export class Workflow {
     const previous = features[i];
     doc.source = previous?.source;
     doc.observation = previous?.observation;
+    if (previous?.featureId) doc.featureId = previous.featureId;
     const locked = new Set(previous?.protectedFields);
     for (const field of [
       "description",
@@ -586,6 +674,432 @@ export class Workflow {
     if (this.current?.id === id) this.current = updated;
     return updated.calls;
   }
+
+  // ---------- 第二阶段：持续功能观察 ----------
+  private featureSetup(
+    c: Case,
+    name: string,
+    at: string,
+  ): { featureId: string; round: number; features: FeatureDoc[] } {
+    const watches = c.watches ?? [];
+    const existing = watches.find((w) => w.name === name);
+    const doc = (c.features ?? []).find((f) => f.name === name);
+    const featureId = existing?.featureId ?? doc?.featureId ?? randomUUID();
+    const round = watches.filter((w) => w.featureId === featureId).length + 1;
+    const features = [...(c.features ?? [])];
+    const index = features.findIndex((f) => f.name === name);
+    if (index < 0) {
+      if (features.length >= 100) throw Error("每个任务最多 100 份文档。");
+      features.push({
+        name,
+        featureId,
+        description: "",
+        prerequisites: "",
+        steps: "",
+        inputs: "",
+        outputs: "",
+        expected: "",
+        actual: "",
+        notes: "",
+        updatedAt: at,
+        source: "功能观察",
+        protectedFields: [],
+      });
+    } else if (!features[index].featureId) {
+      features[index] = { ...features[index], featureId };
+    }
+    return { featureId, round, features };
+  }
+  // 静态阶段先说出目标：标记为“等待启动”，取得有效快照后才开始观察。
+  queueWatch(id: string, rawName: string): { record: Case; watch: Watch } {
+    if (this.busy) throw Error("工作台正忙，请稍后再试。");
+    const c = this.read(id);
+    if (this.current?.id !== id) throw Error("只能为当前任务预定观察目标。");
+    if (!["static", "failed"].includes(c.phase)) throw Error("当前阶段不能预定观察目标。");
+    const name = cleanWatchName(rawName);
+    const at = new Date().toISOString();
+    const watches = cloneWatches(c.watches);
+    const pending = watches.find((w) => w.status === "pending");
+    if (pending) {
+      if (pending.name === name) return { record: c, watch: pending };
+      watches.splice(watches.indexOf(pending), 1);
+    }
+    const base = { ...c, watches };
+    const setup = this.featureSetup(base, name, at);
+    const watch = newWatch({
+      watchId: randomUUID(),
+      featureId: setup.featureId,
+      name,
+      round: setup.round,
+      at,
+      status: "pending",
+    });
+    const next: Case = { ...base, watches: [...watches, watch], features: setup.features };
+    this.replace(next);
+    return { record: next, watch };
+  }
+  // 观察中说出目标：立即取一份新快照作为此次功能基线，创建观察编号。
+  async startWatch(
+    id: string,
+    rawName: string,
+    mode: "start" | "retest" = "start",
+  ): Promise<{ record: Case; watch: Watch; created: boolean; ended?: Watch }> {
+    if (this.busy) throw Error("工作台正忙，请稍后再试。");
+    const name = cleanWatchName(rawName);
+    const c0 = this.read(id);
+    if (this.current?.id !== id) throw Error("只能为当前任务开始观察。");
+    if (c0.phase !== "observing") throw Error("Frida 正在运行时才能开始或重新测试功能观察。");
+    const current = activeWatch(c0);
+    if (current && mode === "start" && current.name === name) {
+      return { record: c0, watch: current, created: false };
+    }
+    const sampled = await this.refresh(id);
+    const c = this.current?.id === id ? this.current : sampled;
+    if (this.busy) throw Error("工作台正忙，请稍后再试。");
+    if (c.phase !== "observing" || !c.dynamic?.last?.modules?.length)
+      throw Error("未能取得有效快照，无法建立观察基线。");
+    const at = new Date().toISOString();
+    const sample = c.dynamic.samples ?? 0;
+    const watches = cloneWatches(c.watches);
+    const active = watches.find((w) => w.status === "active");
+    if (active && mode === "start" && active.name === name) {
+      return { record: c, watch: active, created: false };
+    }
+    if (mode === "retest" && !watches.some((w) => w.name === name))
+      throw Error("没有找到功能「" + name + "」的历史观察，无法重新测试。");
+    let ended: Watch | undefined;
+    if (active) {
+      active.status = "ended";
+      active.endReason = mode === "retest" && active.name === name ? "restarted" : "switched";
+      active.endedAt = at;
+      // 用这一次采样划分前后两个时段：新快照同时是旧轮次的最后一个采样。
+      active.endSample = sample;
+      ended = active;
+    }
+    const base: Case = { ...c, watches };
+    const setup = this.featureSetup(base, name, at);
+    const watch = newWatch({
+      watchId: randomUUID(),
+      featureId: setup.featureId,
+      name,
+      round: setup.round,
+      at,
+      status: "active",
+      startSample: sample,
+      baseline: c.dynamic.last.modules,
+    });
+    const next: Case = { ...base, watches: [...watches, watch], features: setup.features };
+    this.replace(next);
+    return { record: next, watch, created: true, ended };
+  }
+  // 结束当前功能时段，保留 Frida 会话。
+  endWatch(id: string, reason: WatchEndReason = "completed"): { record: Case; watch?: Watch } {
+    if (this.busy) throw Error("工作台正忙，请稍后再试。");
+    const c = this.read(id);
+    if (this.current?.id !== id) throw Error("当前不是活动任务。");
+    const watches = cloneWatches(c.watches);
+    const target = watches.find((w) => w.status === "active");
+    if (!target) return { record: c };
+    target.status = "ended";
+    target.endReason = reason;
+    target.endedAt = new Date().toISOString();
+    target.endSample = c.dynamic?.samples ?? target.startSample;
+    const next: Case = { ...c, watches };
+    this.replace(next);
+    return { record: next, watch: target };
+  }
+  applyWatchRule(
+    id: string,
+    input: {
+      watchId: string;
+      rule: Rule;
+      source: string;
+      boundRevision?: number;
+      cutoffSample?: number;
+      note?: string;
+    },
+  ):
+    | { ok: true; record: Case; revision: RuleRevision; matched: number; total: number }
+    | { ok: false; reason: string } {
+    if (this.busy) throw Error("工作台正忙，请稍后再试。");
+    const c = this.read(id);
+    if (this.current?.id !== id) return { ok: false, reason: "任务已切换，已丢弃过期规则。" };
+    const watches = cloneWatches(c.watches);
+    const sample = c.dynamic?.samples ?? 0;
+    const res = addRuleRevision({ watches }, input.watchId, input.rule, input.source, {
+      at: new Date().toISOString(),
+      sample,
+      boundRevision: input.boundRevision,
+      cutoffSample: input.cutoffSample,
+      note: input.note,
+    });
+    if (!res.ok) return res;
+    delete res.watch.ruleError;
+    const next: Case = { ...c, watches };
+    this.replace(next);
+    const view = ruleView(next, res.watch);
+    return { ok: true, record: next, revision: res.revision, matched: view.matchedCount, total: view.total };
+  }
+  noteRuleError(id: string, watchId: string, boundRevision: number | undefined, reason: string): void {
+    const c = this.read(id);
+    if (this.current?.id !== id) return;
+    const watches = cloneWatches(c.watches);
+    const w = watches.find((x) => x.watchId === watchId);
+    if (!w || w.status !== "active") return;
+    const current = w.rules.at(-1)?.revision ?? 0;
+    if (boundRevision !== undefined && boundRevision !== current) return;
+    w.ruleError = { at: new Date().toISOString(), reason: reason.slice(0, 200) };
+    this.replace({ ...c, watches });
+  }
+  setAutoReview(id: string, enabled: boolean, model?: string, modelKey?: string): Case {
+    if (this.busy) throw Error("工作台正忙，请稍后再试。");
+    const c = this.read(id);
+    if (this.current?.id !== id) throw Error("当前不是活动任务。");
+    if (enabled && c.phase !== "observing") throw Error("Frida 观测中才能开启变化时自动研判。");
+    const autoReview: AutoReview = {
+      enabled,
+      model: enabled ? model : c.autoReview?.model,
+      modelKey: enabled ? modelKey : c.autoReview?.modelKey,
+      requests: c.autoReview?.requests ?? 0,
+      lastAt: c.autoReview?.lastAt,
+      lastError: enabled ? undefined : c.autoReview?.lastError,
+    };
+    return this.replace({ ...c, autoReview });
+  }
+  // 模型配置变化后取消启动时勾选的自动研判，避免把数据发给另一服务。
+  disableAutoReview(): void {
+    const c = this.current;
+    if (!c) return;
+    if (c.autoReview?.enabled) {
+      const next: Case = {
+        ...c,
+        autoReview: { ...c.autoReview, enabled: false, lastError: "模型配置已更改，自动研判已取消。" },
+      };
+      this.replace(next);
+    }
+  }
+  noteAssessmentRequest(id: string, modelKey: string): boolean {
+    const c = this.read(id);
+    if (this.current?.id !== id || !c.autoReview?.enabled || c.autoReview.modelKey !== modelKey) return false;
+    this.replace({ ...c, autoReview: { ...c.autoReview, requests: (c.autoReview.requests ?? 0) + 1 } });
+    return true;
+  }
+  noteAssessmentFailure(id: string, modelKey: string, message: string): void {
+    const c = this.read(id);
+    if (this.current?.id !== id || !c.autoReview?.enabled || c.autoReview.modelKey !== modelKey) return;
+    this.replace({ ...c, autoReview: { ...c.autoReview, lastError: message.slice(0, 160) } });
+  }
+  applyAssessment(
+    id: string,
+    binding: { watchId: string; revision: number; cutoffSample: number; model: string; modelKey: string },
+    parsed: { hypothesis: string; evidenceRefs: string[]; limitations: string[] },
+  ): boolean {
+    const c = this.read(id);
+    if (this.current?.id !== id) return false;
+    if (!c.autoReview?.enabled || c.autoReview.modelKey !== binding.modelKey) return false;
+    if (!["observing", "ended"].includes(c.phase)) return false;
+    const watches = cloneWatches(c.watches);
+    const w = watches.find((x) => x.watchId === binding.watchId);
+    if (!w || w.status !== "active") return false;
+    const rev = w.rules.at(-1)?.revision ?? 0;
+    if (rev !== binding.revision) return false;
+    const valid = validEvidenceRefs(c);
+    const refs = parsed.evidenceRefs.filter((r) => valid.includes(r));
+    const dropped = parsed.evidenceRefs.filter((r) => !valid.includes(r));
+    const limitations = [...parsed.limitations];
+    if (dropped.length)
+      limitations.push("模型引用了不存在的证据编号（" + dropped.slice(0, 4).join("、") + "），已在本地忽略。");
+    const assessment: WatchAssessment = {
+      at: new Date().toISOString(),
+      sample: c.dynamic?.samples ?? binding.cutoffSample,
+      revision: rev,
+      model: binding.model,
+      hypothesis: parsed.hypothesis,
+      evidenceRefs: refs,
+      limitations: limitations.slice(0, 4),
+    };
+    w.assessments = [...w.assessments, assessment].slice(-20);
+    const next: Case = {
+      ...c,
+      watches,
+      autoReview: { ...c.autoReview, lastAt: assessment.at, lastError: undefined },
+    };
+    this.replace(next);
+    return true;
+  }
+
+  // ---------- 第三 / 第四阶段：测试用例、独立核对与 DLL ----------
+  private saveTests(id: string, run: TestRun): Case {
+    const c = this.read(id);
+    const next: Case = { ...c, tests: run };
+    if (c.phase === "complete" && c.observedAt) next.report = renderReport(next);
+    this.save(next, !!next.report);
+    if (this.current?.id === id) this.current = next;
+    return next;
+  }
+  private independentCheck(
+    c: Case,
+    candidates: TestCandidate[],
+    jsResults: ReturnType<typeof evaluateCandidates>,
+  ): {
+    results: ReturnType<typeof evaluateCandidates>;
+    checker: "js" | "dll";
+    consistent?: boolean;
+    note?: string;
+  } {
+    const dir = join(this.dir, c.id, c.dll?.dir ?? "tests");
+    if (c.dll?.ok && findCompiler()) {
+      try {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "record.json"), JSON.stringify(structuredRecord(c), null, 2), "utf8");
+        writeFileSync(join(dir, "cases.json"), JSON.stringify(dllCandidates(candidates), null, 2), "utf8");
+        const dll = runRunner(dir);
+        const consistent = sameEngineResults(jsResults, dll);
+        if (consistent) return { results: mergeDllResults(jsResults, dll), checker: "dll", consistent: true };
+        return {
+          results: jsResults,
+          checker: "js",
+          consistent: false,
+          note: "独立测试程序结果与本地核对器不一致，已采用本地核对器结果并保留提示。",
+        };
+      } catch (err) {
+        return {
+          results: jsResults,
+          checker: "js",
+          note: "独立测试程序未能运行，已使用本地核对器：" + (err instanceof Error ? err.message : String(err)),
+        };
+      }
+    }
+    return { results: jsResults, checker: "js" };
+  }
+  private testTokens = new Map<string, number>();
+  async generateTests(
+    id: string,
+    opts: {
+      origin: "AI" | "local";
+      model?: string;
+      ask?: (record: Case, prompt: string) => Promise<string>;
+    },
+  ): Promise<{ record: Case; run: TestRun }> {
+    if (this.busy) throw Error("工作台正忙，请稍后再试。");
+    const c = this.read(id);
+    const ready = testReadiness(c);
+    if (!ready.ok) throw Error(ready.reason);
+    const token = (this.testTokens.get(id) ?? 0) + 1;
+    this.testTokens.set(id, token);
+    const at = new Date().toISOString();
+    let raw: unknown[];
+    let generator: string;
+    let model: string | undefined;
+    if (opts.origin === "AI") {
+      if (!opts.ask || !opts.model) throw Error("请先连接模型，再使用 AI 生成测试用例。");
+      const answer = await opts.ask(c, testingPrompt(c));
+      // 绑定任务：返回时被更新的生成请求取代、任务不再是同一记录则废弃候选。
+      if (this.testTokens.get(id) !== token) throw Error("已有新的生成请求，已丢弃过期的候选测试用例。");
+      const latest = this.read(id);
+      const again = testReadiness(latest);
+      if (!again.ok) throw Error(again.reason);
+      const parsed = parseCandidateAnswer(answer);
+      if (!parsed.ok) throw Error(parsed.reason + " 已保留原有测试结果。");
+      raw = parsed.list;
+      generator = "AI 提案 · " + opts.model;
+      model = opts.model;
+    } else {
+      raw = localCandidates(c);
+      generator = "本地默认";
+    }
+    if (this.testTokens.get(id) !== token) throw Error("已有新的生成请求，已丢弃过期的候选测试用例。");
+    const latest = this.read(id);
+    const again = testReadiness(latest);
+    if (!again.ok) throw Error(again.reason);
+    const { valid, invalid } = validateCandidates(raw, latest, opts.origin === "AI" ? "AI 提案" : "本地默认");
+    const jsResults = evaluateCandidates(valid, latest);
+    const checked = this.independentCheck(latest, valid, jsResults);
+    const run: TestRun = {
+      at,
+      generator,
+      ...(model ? { model } : {}),
+      candidates: valid,
+      results: checked.results,
+      invalid,
+      review: reviewFeatures(latest),
+      checker: checked.checker,
+      ...(checked.consistent !== undefined ? { consistentWithJs: checked.consistent } : {}),
+      ...(checked.note ? { note: checked.note } : {}),
+    };
+    const record = this.saveTests(id, run);
+    return { record, run };
+  }
+  // 重新测试只读取同一份记录，不重新启动 EXE。
+  runTests(id: string): { record: Case; run: TestRun } {
+    if (this.busy) throw Error("工作台正忙，请稍后再试。");
+    const c = this.read(id);
+    const ready = testReadiness(c);
+    if (!ready.ok) throw Error(ready.reason);
+    if (!c.tests?.candidates?.length) throw Error("尚无测试用例，请先生成测试用例。");
+    const jsResults = evaluateCandidates(c.tests.candidates, c);
+    const checked = this.independentCheck(c, c.tests.candidates, jsResults);
+    const run: TestRun = {
+      ...c.tests,
+      at: new Date().toISOString(),
+      results: checked.results,
+      review: reviewFeatures(c),
+      checker: checked.checker,
+      ...(checked.consistent !== undefined ? { consistentWithJs: checked.consistent } : {}),
+      ...(checked.note ? { note: checked.note } : {}),
+    };
+    if (checked.consistent === undefined) delete run.consistentWithJs;
+    const record = this.saveTests(id, run);
+    return { record, run };
+  }
+  buildTestDll(id: string): { record: Case; info: DllInfo } {
+    if (this.busy) throw Error("工作台正忙，请稍后再试。");
+    const c = this.read(id);
+    const ready = testReadiness(c);
+    if (!ready.ok) throw Error(ready.reason);
+    if (!c.tests?.candidates?.length) throw Error("请先生成测试用例，再生成测试 DLL。");
+    const dir = join(this.dir, id, "tests");
+    const outcome = buildDll(dir, structuredRecord(c), dllCandidates(c.tests.candidates));
+    const at = new Date().toISOString();
+    if (!outcome.ok) {
+      const failed: Case = { ...c, dll: { ok: false, at, dir: "tests", error: outcome.error, output: outcome.output } };
+      this.save(failed);
+      if (this.current?.id === id) this.current = failed;
+      throw Error(outcome.error + (outcome.output ? " " + outcome.output.slice(0, 500) : ""));
+    }
+    const jsResults = evaluateCandidates(c.tests.candidates, c);
+    const consistent = sameEngineResults(jsResults, outcome.results);
+    const info: DllInfo = {
+      ok: true,
+      at,
+      dir: "tests",
+      dll: outcome.dll,
+      runner: outcome.runner,
+      dllSha: outcome.dllSha,
+      dllBytes: outcome.dllBytes,
+      runnerSha: outcome.runnerSha,
+      runnerBytes: outcome.runnerBytes,
+      compiler: outcome.compiler,
+      output: outcome.output,
+    };
+    const run: TestRun = {
+      ...c.tests,
+      at,
+      results: consistent ? mergeDllResults(jsResults, outcome.results) : jsResults,
+      review: reviewFeatures(c),
+      checker: consistent ? "dll" : "js",
+      consistentWithJs: consistent,
+      note: consistent
+        ? "已由独立测试程序（TracePiChecks.dll）核对，结果与本地核对器一致。"
+        : "独立测试程序结果与本地核对器不一致，已采用本地核对器结果，请检查。",
+    };
+    const next: Case = { ...c, dll: info, tests: run };
+    if (c.phase === "complete" && c.observedAt) next.report = renderReport(next);
+    this.save(next, !!next.report);
+    if (this.current?.id === id) this.current = next;
+    return { record: next, info };
+  }
+
   history() {
     const list = [];
     for (const id of readdirSync(this.dir)) {
@@ -619,6 +1133,10 @@ export class Workflow {
         created: resume?.created ?? new Date().toISOString(),
         chat: resume?.chat ?? [],
         features: resume?.features,
+        watches: resume?.watches,
+        idle: resume?.idle,
+        tests: resume?.tests,
+        dll: resume?.dll,
         sample: s,
         example: s.path.toLowerCase() === demo.toLowerCase(),
         phase: resume?.phase === "failed" ? "failed" : "static",
@@ -673,6 +1191,12 @@ export class Workflow {
         rememberModules(d);
         next.dynamic = d;
         next.phase = d.status === "running" ? "observing" : "ended";
+        let started: Watch[] = [];
+        if (next.phase === "observing" && d.last?.modules?.length) {
+          const activation = activatePending({ watches: next.watches }, d, new Date().toISOString());
+          next.watches = activation.watches;
+          started = activation.started;
+        }
         if (next.phase === "ended") this.observer.close();
         next.chat = [
           ...(next.chat ?? []),
@@ -683,9 +1207,12 @@ export class Workflow {
             phase: next.phase,
             action: "dynamic",
             a:
-              next.phase === "observing"
+              (next.phase === "observing"
                 ? `Frida 已启动。首次快照记录了 ${d.first.modules.length} 个模块。你可以操作程序，随时提问，完成后手动停止并生成报告。`
-                : "程序已经退出或观测已断开。已保留最后一次有效快照，等待手动生成报告。",
+                : "程序已经退出或观测已断开。已保留最后一次有效快照，等待手动生成报告。") +
+              (started.length
+                ? `\n已开始观察「${started.map((w) => w.name).join("」「")}」，基线采样 #${d.samples}。`
+                : ""),
           },
         ];
       } catch (err) {
@@ -715,21 +1242,30 @@ export class Workflow {
 
   private async capture(c: Case, command: "sample" | "stop" | "stop-close") {
     let d: Observation;
+    let failed = false;
     try {
       if (!this.observer) throw Error("会话已断开。");
       d = await this.observer.request(command);
-      rememberModules(d, c.dynamic);
     } catch {
+      failed = true;
       d = { ...c.dynamic!, status: "disconnected" };
     }
+    const base = this.current?.id === c.id ? this.current : c;
+    rememberModules(d, base.dynamic);
+    const at = new Date().toISOString();
+    const ingested = ingestSnapshot(base, d, { at, failed });
     const next: Case = {
-      ...this.current!,
+      ...base,
       dynamic: d,
       phase: d.status === "running" ? "observing" : "ended",
+      watches: ingested.watches,
+      idle: ingested.idle,
     };
     if (next.phase === "ended") {
       this.observer?.close();
       this.observer = undefined;
+      if (next.autoReview?.enabled)
+        next.autoReview = { ...next.autoReview, enabled: false, lastError: "观测已结束，自动研判已停止。" };
       if (command === "sample")
         next.chat = [
           ...(next.chat ?? []),
@@ -746,8 +1282,9 @@ export class Workflow {
     this.current = next;
     if (
       next.phase === "ended" ||
+      ingested.changed ||
       (d.samples ?? 0) % 15 === 0 ||
-      JSON.stringify(c.dynamic?.last) !== JSON.stringify(d.last)
+      JSON.stringify(base.dynamic?.last) !== JSON.stringify(d.last)
     )
       this.save(next);
     return next;
@@ -763,6 +1300,28 @@ export class Workflow {
       if (!["observing", "ended"].includes(c.phase) || !c.dynamic) throw Error("没有等待结束的观测。");
       if (c.phase === "observing") c = await this.capture(c, closeTarget ? "stop-close" : "stop");
       const next: Case = { ...c, phase: "complete", review: c.review && { ...c.review } };
+      // 收尾：任何仍未结束的观察时段都在手动停止时封存。
+      if ((next.watches ?? []).some((w) => w.status === "active")) {
+        const reason: WatchEndReason =
+          next.dynamic?.status === "exited"
+            ? "exited"
+            : next.dynamic?.status === "disconnected"
+              ? "disconnected"
+              : "stopped";
+        const at = new Date().toISOString();
+        next.watches = cloneWatches(next.watches).map((w) =>
+          w.status === "active"
+            ? {
+                ...w,
+                status: "ended" as const,
+                endReason: reason,
+                endedAt: at,
+                endSample: next.dynamic?.samples ?? w.startSample,
+              }
+            : w,
+        );
+      }
+      if (next.autoReview?.enabled) next.autoReview = { ...next.autoReview, enabled: false };
       const review = this.review;
       this.disconnect();
       if (review && next.review && next.dynamic) {
@@ -849,6 +1408,17 @@ export function evidence(c: Case) {
       : undefined,
     callNoteCount: c.calls?.length ?? 0,
     comparison: compare(c),
+    watch: (c.watches ?? []).length ? watchBrief(c) : undefined,
+    tests: c.tests
+      ? {
+          total: c.tests.results.length,
+          passed: c.tests.results.filter((r) => r.status === "pass").length,
+          diff: c.tests.results.filter((r) => r.status === "diff").length,
+          insufficient: c.tests.results.filter((r) => r.status === "insufficient").length,
+          invalid: c.tests.invalid.length,
+          checker: c.tests.checker,
+        }
+      : undefined,
     error: c.error ? "运行未完成" : undefined,
   };
 }
@@ -940,3 +1510,5 @@ export default function reverse(pi: ExtensionAPI) {
     if (flow.current?.phase === "observing") await flow.refresh(flow.current.id);
   });
 }
+
+export { watchSummary, activeWatch, pendingWatch, testReadiness, endReasonLabels };

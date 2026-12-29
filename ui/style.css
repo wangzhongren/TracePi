@@ -1424,3 +1424,205 @@ dialog.setup {
     display: none;
   }
 }
+
+/* 第二阶段 · 功能观察面板 */
+.watch-now p + p {
+  margin-top: 6px;
+}
+.watch-card .scroll,
+.watch-card table {
+  border-top: 1px solid #edf0f5;
+}
+.watch-card tr.hit td:first-child {
+  box-shadow: inset 3px 0 #325fef;
+}
+.watch-review {
+  padding: 10px 14px 4px;
+  border-top: 1px solid #edf0f5;
+}
+.watch-review p {
+  margin-top: 4px;
+}
+.assessment {
+  margin: 8px 14px 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f5f8ff;
+  border: 1px solid #e3ebfc;
+  font-size: 13px;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+.assessment b {
+  color: #2b3d63;
+}
+details.round {
+  border-top: 1px solid #edf0f5;
+}
+details.round summary {
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  font-size: 13px;
+}
+details.round summary b {
+  font: 600 13px "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  white-space: nowrap;
+}
+details.round summary .muted {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.repeat {
+  border-top: 1px solid #edf0f5;
+  font-size: 13px;
+}
+.repeat p + p {
+  margin-top: 4px;
+}
+/* 第三 / 第四阶段：测试结果、DLL 与独立测试页 */
+.test-results {
+  padding-top: 0;
+}
+.test-list {
+  display: grid;
+  gap: 10px;
+}
+.test-item {
+  border: 1px solid #e6ebf3;
+  border-left: 4px solid #b8c4d8;
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: #fcfdff;
+  min-width: 0;
+}
+.test-item.status-pass {
+  border-left-color: #17a374;
+}
+.test-item.status-diff {
+  border-left-color: #d58a1f;
+}
+.test-item.status-insufficient {
+  border-left-color: #8f9bb0;
+}
+.test-item .row {
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.test-item b {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.badge.test-status.pass {
+  background: #e2f5ee;
+  color: #0d7557;
+}
+.badge.test-status.diff {
+  background: #fcf0dc;
+  color: #96590b;
+}
+.badge.test-status.insufficient {
+  background: #eceff5;
+  color: #59657c;
+}
+.test-detail {
+  display: grid;
+  grid-template-columns: 42px 1fr;
+  gap: 3px 10px;
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.test-detail dt {
+  color: var(--muted);
+}
+.test-detail dd {
+  margin: 0;
+  color: #36455f;
+  overflow-wrap: anywhere;
+}
+.invalid {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #fbf6ee;
+  color: #6b5424;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.invalid ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.review-list {
+  display: grid;
+  gap: 10px;
+  padding: 0 14px 14px;
+}
+.review-item {
+  border: 1px solid #e6ebf3;
+  border-radius: 10px;
+  padding: 9px 11px;
+  font-size: 13px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.review-item p + p {
+  margin-top: 3px;
+}
+.dll-card pre {
+  margin: 8px 0 0;
+  padding: 9px 11px;
+  background: #f5f7fb;
+  border-radius: 8px;
+  font: 12px/1.6 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: #40506a;
+}
+.record-actions {
+  flex-wrap: wrap;
+  padding: 0;
+  margin: 6px 0 4px;
+}
+.module-filter {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0 14px 10px;
+}
+.module-filter input[type="search"],
+.module-filter input:not([type]) {
+  flex: 1;
+  font: inherit;
+  font-size: 13px;
+  border: 1px solid #d2dbed;
+  border-radius: 9px;
+  padding: 7px 11px;
+  outline: none;
+  min-width: 0;
+}
+.module-filter input:focus {
+  border-color: #7998fb;
+  box-shadow: 0 0 0 3px #eaf0ff;
+}
+.module-filter label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: #36455f;
+  white-space: nowrap;
+}
+.card-head.sub {
+  padding-top: 4px;
+  padding-bottom: 8px;
+}
+.module-table tr[hidden] {
+  display: none;
+}

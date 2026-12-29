@@ -159,6 +159,7 @@ function mergeDoc(features, note, source, q, now, observation) {
   }
   if (!changed) return;
   if (observation) doc.observation = observation;
+  // A watch-created document keeps its own source unless AI fills fields.
   doc.source = source === "AI 整理" ? source : (existing?.source ?? source);
   doc.updatedAt = now;
   if (existing) features[features.indexOf(existing)] = doc;

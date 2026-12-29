@@ -207,9 +207,9 @@ function render() {
     <section id="inspector" aria-label="分析面板">
       <nav class="steps" aria-label="分析阶段">
         <button class="step" data-act="tab" data-i="0"><span>01 静态分析</span><small>${c ? "已完成" : "待选择"}</small></button>
-        <button class="step" data-act="tab" data-i="1" ${c ? "" : "disabled"}><span>02 Frida</span><small>${live() ? "观测中" : c?.phase === "ended" ? "待报告" : c?.dynamic ? "已完成" : c?.error ? "未完成" : "待观测"}</small></button>
-        <button class="step reserved" disabled><span>03 DLL 生成</span><small>未开放</small></button>
-        <button class="step reserved" disabled><span>04 测试页面</span><small>未开放</small></button>
+        <button class="step" data-act="tab" data-i="1" ${c ? "" : "disabled"}><span>02 Frida</span><small>${live() ? "观测中" : c?.phase === "ended" ? "待报告" : c?.dynamic ? (data.watch?.active ? "观察中" : "已完成") : c?.error ? "未完成" : "待观测"}</small></button>
+        <button class="step" data-act="tab" data-i="3" ${c ? "" : "disabled"}><span>03 测试与 DLL</span><small>${c?.tests ? "已生成 " + c.tests.results.length + " 项" : c?.dll?.ok ? "DLL 已生成" : testReadinessReason() === "" ? "待生成" : "待完成观测"}</small></button>
+        <button class="step" data-act="tab" data-i="4" ${c ? "" : "disabled"}><span>04 测试页面</span><small>${c?.tests ? (c.dll?.ok ? "可独立核对" : "可查看") : "待生成用例"}</small></button>
       </nav>
       <div class="inspector-body">${sampleHeader()}${observationControls()}<div class="stack" id="result"></div></div>
     </section>`;
@@ -261,7 +261,7 @@ function imports() {
 function dynamic() {
   const d = c.dynamic,
     x = data.comparison;
-  let head = `<section class="card"><div class="card-head">${icon("pulse")}<h2>Frida 动态观测</h2></div>`;
+  let head = `<section class="card"><div class="card-head">${icon("pulse")}<h2>Frida 动态观测</h2><span class="spacer"></span>${c.phase === "complete" ? `<button class="outline" data-act="tab" data-i="4">${icon("check")}查看测试</button>` : ""}</div>`;
   if (!d)
     return (
       head +
@@ -284,6 +284,234 @@ function dynamic() {
     ${x.modules.map((n) => `<tr><td>${esc(n)}</td><td>${x.matched.some((v) => v.toLowerCase() === n.toLowerCase()) ? "是" : "—"}</td><td>${d.first.modules.includes(n) ? "✓" : "—"}</td><td>${d.last?.modules.includes(n) ? "✓" : "—"}</td></tr>`).join("")}</tbody></table></div></section>`
   );
 }
+// ---------- 第二阶段：功能观察面板 ----------
+function ruleText(steps) {
+  return (steps || [])
+    .map((step) =>
+      step.op === "changes"
+        ? "changes（相邻快照全部差异）"
+        : step.op === "select"
+          ? "select（" + step.contains.join("、") + "）"
+          : "imports（静态导入同名核对）",
+    )
+    .join(" → ");
+}
+function watchRows(rows) {
+  if (!rows || !rows.length)
+    return `<div class="text"><p>尚未记录到模块变化。没有变化不能说明功能未执行。</p></div>`;
+  return `<div class="scroll"><table><thead><tr><th>采样</th><th>模块</th><th>变化</th><th>次数</th><th>静态同名导入</th><th>基线已存在</th><th>结论</th></tr></thead><tbody>${rows
+    .map(
+      (r) =>
+        `<tr class="${r.selected ? "hit" : ""}"><td>${r.firstSample} → ${r.lastSample}</td><td>${esc(r.module)}</td><td>${esc(r.directionText || (r.direction === "appeared" ? "新出现" : "不再出现"))}</td><td>${r.count}</td><td>${r.importsChecked === false && !r.directImport ? "—" : r.directImport ? "是" : "否"}</td><td>${r.baselineExisted ? "是" : "否"}</td><td>${esc(r.conclusion)}</td></tr>`,
+    )
+    .join("")}</tbody></table></div>`;
+}
+function watchPanel() {
+  const w = data.watch;
+  if (!c || !w) return "";
+  const rounds = w.rounds ?? [];
+  const note =
+    "模块变化只说明采样时刻的列表差异（时间相关，待验证），不能证明函数被调用；功能观察与函数调用分开记录，不计入调用次数。";
+  if (!rounds.length)
+    return `<section class="card watch-card"><div class="card-head">${icon("pulse")}<h2>功能观察</h2><span class="count">0</span></div>
+      <div class="text"><p>没有功能目标。在对话里说出想研究的功能（例如“我要分析导出 PDF 功能”），工作台会立即取新快照作为基线，并持续比较相邻有效采样。</p><p class="muted">${note}</p></div></section>`;
+  const active = w.active;
+  const pending = w.pending;
+  const auto = c.autoReview ?? w.autoReview ?? { enabled: false, requests: 0 };
+  const latestAssessment = active?.assessments?.at(-1);
+  let html = `<section class="card watch-card"><div class="card-head">${icon("pulse")}<h2>功能观察</h2><span class="count">${rounds.length}</span><span class="spacer"></span><small class="record-mode">${esc(active ? "观察中" : pending ? "等待启动" : live() ? "等待下一个功能" : "已封存")}</small></div>`;
+  if (active) {
+    const v = active.view;
+    html += `<div class="text watch-now">
+      <p><strong>${esc(active.name)}</strong> · 第 ${active.round} 轮 · <span id="watch-range">采样 #${active.startSample}–#${active.currentSample}</span> · <span id="watch-samples">有效采样 ${active.validSamples} 次</span> · 变化 ${active.changeCount} 项 · <span id="watch-updated">最后更新 ${active.lastSampleAt ? when(active.lastSampleAt) : "—"}</span></p>
+      <p>规则 第 ${v.revision} 版 · ${esc(v.source)} · ${esc(v.stepsText)} · 生效采样 #${v.effectiveSample}${v.recomputeFrom !== undefined ? ` · 回算 #${v.recomputeFrom}–#${v.recomputeTo}` : ""}${v.note ? " · " + esc(v.note) : ""}</p>
+      ${v.selectTerms && v.selectTerms.length ? `<p>筛选词 ${esc(v.selectTerms.join("、"))} · ${v.matchedCount ? "匹配 " + v.matchedCount + " 项" : "未命中，仍保留全部原始变化"}</p>` : ""}
+      ${active.ruleError ? `<p class="bad">最近规则请求：${esc(active.ruleError.reason)}</p>` : ""}
+      ${active.truncated ? '<p class="bad">模块列表达到上限，部分采样已跳过差异对比，未产生变化条目的采样不代表没有变化。</p>' : ""}
+      ${active.gaps?.length ? `<p class="bad">数据缺口 ${active.gaps.length} 处：${esc(active.gaps.slice(0, 4).map((g) => "采样 #" + g.afterSample + " 后（" + g.reason + "）").join("；"))}</p>` : ""}
+    </div>
+    ${watchRows(v.rows)}
+    ${live() ? `<div class="watch-review"><label class="review"><input id="autoReview" type="checkbox" ${auto.enabled ? "checked" : ""} ${model ? "" : "disabled"}>变化时自动研判（仅在出现新变化组合时请求模型）</label>
+      <p class="muted">${auto.enabled ? `模型 ${esc(auto.model || modelName())} · 已请求 ${auto.requests ?? 0} 次` : model ? "关闭时仍持续本地采样与筛选。" : "连接模型后可用；关闭时仍持续本地采样。"}${auto.lastError ? " · " + esc(auto.lastError) : ""}</p></div>` : ""}
+    ${latestAssessment ? `<div class="assessment"><b>模型研判（${esc(latestAssessment.model)} · 采样 #${latestAssessment.sample} · 模型推断，需核对）</b><p>${esc(latestAssessment.hypothesis)}</p><p class="muted">证据 ${latestAssessment.evidenceRefs.length ? latestAssessment.evidenceRefs.map((r) => "[" + esc(r) + "]").join(" ") : "无有效引用"}${latestAssessment.limitations.length ? " · 限制 " + esc(latestAssessment.limitations.join("；")) : ""}</p></div>` : ""}`;
+  } else if (pending) {
+    html += `<div class="text"><p><strong>${esc(pending.name)}</strong> · 第 ${pending.round} 轮 · 等待启动</p><p>确认运行并启动 Frida 并取得有效快照后，才会以该快照为基线开始观察。</p></div>`;
+  } else {
+    html += `<div class="text"><p>等待下一个功能。${live() ? "Frida 会话保持运行，空闲期间仍保留会话快照。" : "当前没有进行中的功能观察。"}</p></div>`;
+  }
+  const ended = rounds.filter((r) => r.status === "ended");
+  if (ended.length)
+    html += ended
+      .map(
+        (r) =>
+          `<details class="round"><summary>${icon("right")}<b>第 ${r.round} 轮 · ${esc(r.name)}</b><span class="muted">${esc(r.endReasonText || "已结束")} · 采样 #${r.startSample}–#${r.endSample ?? r.startSample} · 有效采样 ${r.validSamples} 次 · 变化 ${r.changeCount} 项 · 规则第 ${r.view.revision} 版 ${esc(r.view.source)}</span></summary>
+          <div class="text"><p>规则：${esc(r.view.stepsText)} · 生效采样 #${r.view.effectiveSample}${r.view.recomputeFrom !== undefined ? ` · 回算 #${r.view.recomputeFrom}–#${r.view.recomputeTo}` : ""}${r.gaps?.length ? ` · 数据缺口 ${r.gaps.length} 处` : ""}${r.truncated ? " · 列表截断" : ""}</p>
+          ${r.assessments?.length ? r.assessments.slice(-2).map((a) => `<p><b>模型研判（${esc(a.model)}，采样 #${a.sample}）</b>：${esc(a.hypothesis)} ${a.evidenceRefs.map((x) => "[" + esc(x) + "]").join(" ")}</p>`).join("") : ""}</div>
+          ${watchRows(r.view.rows)}</details>`,
+      )
+      .join("");
+  const rep = w.repeat;
+  if (rep && (rep.repeated.length || rep.once.length || rep.idle.length))
+    html += `<div class="text repeat">
+      <p><b>重复出现</b>：${rep.repeated.length ? esc(rep.repeated.map((e) => `${e.feature} · ${e.module}（${e.directionText}，第 ${e.rounds.join("、")} 轮）`).join("；")) : "无"}</p>
+      <p><b>只出现一次</b>：${rep.once.length ? esc(rep.once.map((e) => `${e.feature} · ${e.module}（${e.directionText}）`).join("；")) : "无"}</p>
+      <p><b>空闲时也出现</b>：${rep.idle.length ? esc(rep.idle.map((e) => `${e.module}（${e.directionText}）`).join("；")) : "无"}</p></div>`;
+  if (w.idle?.changes?.length)
+    html += `<details class="round"><summary>${icon("right")}<b>空闲采样变化</b><span class="muted">无功能目标期间 · ${w.idle.changes.length} 项</span></summary>${watchRows(
+      w.idle.changes.map((ch) => ({
+        firstSample: ch.firstSample,
+        lastSample: ch.lastSample,
+        module: ch.module,
+        directionText: ch.direction === "appeared" ? "新出现" : "不再出现",
+        count: ch.count,
+        directImport: ch.directImport,
+        importsChecked: true,
+        baselineExisted: false,
+        selected: false,
+        conclusion: ch.direction === "appeared" ? "同期变化，待验证" : "仅说明快照差异",
+      })),
+    )}</details>`;
+  html += `<div class="text"><p class="muted">${note}</p></div></section>`;
+  return html;
+}
+
+// ---------- 第三 / 第四阶段：测试用例、DLL 与独立测试页 ----------
+function testReadinessReason() {
+  if (!c) return "尚未选择程序。";
+  if (c.phase === "failed") return "观测失败：" + (c.error || "动态观测未完成") + "。已停止测试。";
+  if (c.phase !== "complete")
+    return "任务尚未完成观测并生成报告。请先手动停止观测并生成报告，再从同一份记录生成测试用例。";
+  if (!c.dynamic?.first) return "缺少首次观测 D1，无法进入第三阶段。";
+  if (c.dynamic.sha !== s.sha) return "静态与动态记录的样本摘要不一致，拒绝出具测试结论。";
+  return "";
+}
+function testResultsHtml(t) {
+  if (!t) return "";
+  let html = "";
+  if (t.results?.length)
+    html += `<div class="test-list">${t.results
+      .map(
+        (r) => `<article class="test-item status-${r.status}">
+      <div class="row"><b>${esc(r.id)} · ${esc(r.title)}</b><span class="badge test-status ${r.status}">${esc(r.statusText)}</span><span class="spacer"></span><small class="muted">${esc(r.kindText)}${r.module ? " · " + esc(r.module) : ""}${r.origin ? " · " + esc(r.origin) : ""}</small></div>
+      <dl class="test-detail"><dt>预期</dt><dd>${esc(r.expected)}</dd><dt>实际</dt><dd>${esc(r.actual)}</dd><dt>证据</dt><dd>${(r.evidence || []).map((e) => "[" + esc(e) + "]").join(" ")}</dd><dt>限制</dt><dd>${esc(r.limitations)}</dd></dl>
+    </article>`,
+      )
+      .join("")}</div>`;
+  else html += "<p>没有可执行的测试用例。</p>";
+  if (t.invalid?.length)
+    html += `<div class="invalid"><p><b>无效建议（已单独列出并忽略，不影响其余用例）</b></p><ul>${t.invalid
+      .map((i) => `<li>第 ${i.index} 条 · ${esc(i.reason)} <code>${esc(String(i.raw || "").slice(0, 140))}</code></li>`)
+      .join("")}</ul></div>`;
+  return html;
+}
+function reviewHtml(t) {
+  if (!t?.review?.length) return "";
+  return `<section class="card"><div class="card-head">${icon("file")}<h2>本地复核 · 功能文档与调用记录</h2><span class="count">${t.review.length}</span></div>
+    <div class="review-list">${t.review
+      .map(
+        (r) => `<div class="review-item"><div class="row"><b>${esc(r.feature)}</b><span class="badge test-status ${r.status}">${esc(r.statusText)}</span><small class="muted">调用 ${r.calls} 次</small></div>
+        <p>预期：${esc(r.expected || "—")}</p>
+        <p>观察：${esc(r.values.map((v) => `${v.functionName}(${v.inputs}) → ${v.returnValue}${v.outputs !== "—" ? " · 出参 " + v.outputs : ""}`).join("；") || "—")}</p>
+        <p class="muted">${esc(r.note)} ${esc(r.limitations)}</p></div>`,
+      )
+      .join("")}</div></section>`;
+}
+function testsPanel() {
+  const reason = testReadinessReason();
+  if (reason)
+    return `<section class="card"><div class="card-head">${icon("check")}<h2>第三阶段 · 从观测记录生成测试用例</h2></div><div class="text"><p class="bad">${esc(reason)}</p><p>测试只读取同一份已完成的任务记录，不会重新启动目标程序。</p></div></section>`;
+  const t = c.tests,
+    dll = c.dll;
+  const canAI = !!model;
+  return `<section class="card"><div class="card-head">${icon("spark")}<h2>第三阶段 · 从观测记录生成测试用例</h2><span class="count">${t?.results?.length ?? 0}</span></div>
+    <div class="text">
+      <p>模型只提出候选数据，结果由本地独立核对器按固定规则计算：通过、有差异或证据不足。仅接受 architecture_match、image_match、module_presence、module_diff 四种检查类型与当前任务真实存在的证据编号；模型不能直接把判断标为通过。</p>
+      <div class="record-actions">
+        ${canAI ? `<button class="primary" data-act="tests-gen" data-origin="AI">${icon("spark")}AI 生成测试用例</button>` : ""}
+        <button class="${canAI ? "outline" : "primary"}" data-act="tests-gen" data-origin="local">${icon("check")}${canAI ? "本地默认用例" : "生成测试用例"}</button>
+        ${t ? `<button class="outline" data-act="tests-run">${icon("refresh")}重新测试</button>` : ""}
+      </div>
+      ${t ? `<p class="muted">生成方式 ${esc(t.generator)} · 核对器 ${t.checker === "dll" ? "独立测试程序（TracePiChecks.dll）" : "本地核对器"} · ${esc(when(t.at))}${t.note ? " · " + esc(t.note) : ""}</p>` : ""}
+      ${t ? '<p class="muted">重新测试只读取同一份记录，不会重新启动 EXE；原始观测记录保持不变。</p>' : ""}
+    </div>
+    ${t ? `<div class="text test-results">${testResultsHtml(t)}</div>` : ""}
+    </section>
+    ${t ? reviewHtml(t) : ""}
+    <section class="card dll-card"><div class="card-head">${icon("binary")}<h2>DLL 生成 · 托管类库</h2>${dll?.ok ? '<span class="count">已生成</span>' : ""}<span class="spacer"></span><button class="outline" data-act="dll-build" ${t?.candidates?.length ? "" : "disabled"}>${icon("play")}${dll?.ok ? "重新生成测试 DLL" : "生成测试 DLL"}</button></div>
+      <div class="text">
+        <p>把固定的比较规则编译为独立测试程序引用的托管类库（TracePiChecks.dll）与独立测试程序（TracePiTestRunner.exe）。AI 只生成用例数据；类库读取数据并返回结果，不加载进被分析程序。</p>
+        ${
+          dll?.ok
+            ? `<p>位置 <code>cases/${esc(c.id)}/tests/${esc(dll.dll)}</code>（${bytes(dll.dllBytes)}，SHA-256 <code>${esc(String(dll.dllSha).slice(0, 16))}…</code>）<br>独立测试程序 <code>${esc(dll.runner)}</code>（${bytes(dll.runnerBytes)}）· ${esc(dll.compiler || "")} · ${esc(when(dll.at))}</p>
+          ${dll.output && dll.output !== "无警告或错误。" ? `<details><summary>查看编译输出</summary><pre>${esc(dll.output)}</pre></details>` : ""}
+          ${t?.consistentWithJs === true ? '<p class="good">独立测试程序核对结果与本地核对器一致。</p>' : t?.consistentWithJs === false ? '<p class="bad">独立测试程序与本地核对器结果不一致，已采用本地核对器结果，请检查。</p>' : ""}`
+            : dll && !dll.ok
+              ? `<p class="bad">上次生成失败：${esc(dll.error || "")}</p>`
+              : ""
+        }
+      </div></section>`;
+}
+function moduleRows() {
+  const d = c.dynamic;
+  if (!d || !d.first) return [];
+  const first = d.first.modules,
+    last = d.last?.modules ?? null;
+  const f = new Set(first.map((n) => n.toLowerCase()));
+  const l = new Set((last ?? []).map((n) => n.toLowerCase()));
+  const names = new Map();
+  for (const n of first) names.set(n.toLowerCase(), n);
+  for (const n of last ?? []) if (!names.has(n.toLowerCase())) names.set(n.toLowerCase(), n);
+  return [...names.values()].map((name) => {
+    const k = name.toLowerCase();
+    const inFirst = f.has(k),
+      inLast = last ? l.has(k) : null;
+    const state =
+      inLast === null
+        ? "缺少最近快照，仅比较首次"
+        : inFirst && inLast
+          ? "仍在"
+          : inFirst
+            ? "不再出现"
+            : "新增";
+    return { name, inFirst, inLast, state, changed: inLast !== null && inFirst !== inLast };
+  });
+}
+function testPagePanel() {
+  const reason = testReadinessReason();
+  const t = c.tests;
+  const mods = moduleRows();
+  const diffs = mods.filter((m) => m.changed).length;
+  const spawn = c.dynamic?.mode === "spawn";
+  return `<section class="card"><div class="card-head">${icon("check")}<h2>第四阶段 · 独立测试页</h2>${t ? `<span class="count">${t.results.length} 项</span>` : ""}<span class="spacer"></span>
+      <button class="primary" data-act="open-test-page" ${reason ? "disabled" : ""}>${icon("play")}打开独立测试页</button>
+      ${t ? `<button class="outline" data-act="tests-run">${icon("refresh")}重新测试</button>` : ""}</div>
+    <div class="text">
+      <p>顶部显示任务名与观测时间，中部为各项判断及证据，下方支持模块搜索与“仅看变化”筛选。独立测试页通过本地回环地址的只读结果流（WebSocket）接收本任务结果，校验页面来源与任务访问凭据；服务不接收脚本、进程操作或文件路径，也不需要模型密钥。</p>
+      ${reason ? `<p class="bad">${esc(reason)}</p>` : t ? "" : '<p class="muted">尚未生成测试用例：可先到“03 测试与 DLL”生成，测试页仍可查看模块列表。</p>'}
+      <p><b>${esc(s.name)}</b>${c.observedAt ? " · 观测时间 " + esc(new Date(c.observedAt).toLocaleString("zh-CN", { hour12: false })) : ""}</p>
+    </div>
+    ${t ? `<div class="text test-results">${testResultsHtml(t)}</div>` : ""}
+    <div class="card-head sub"><h2>模块搜索与筛选</h2><span class="count">${mods.length}</span><span class="spacer"></span><span class="muted">${diffs} 项变化（${spawn ? "恢复前 → 最近快照" : "第一次 → 第二次"}）</span></div>
+    <div class="module-filter"><input id="mod-search" aria-label="搜索模块" placeholder="搜索模块名" autocomplete="off"><label><input type="checkbox" id="mod-changes"> 仅看变化</label></div>
+    <div class="scroll"><table class="module-table"><thead><tr><th>模块</th><th>${spawn ? "恢复前" : "第一次"}</th><th>${spawn ? "最近快照" : "第二次"}</th><th>变化</th></tr></thead><tbody>
+    ${mods
+      .map(
+        (m) =>
+          `<tr data-name="${esc(m.name.toLowerCase())}" data-diff="${m.changed ? "1" : "0"}"><td>${esc(m.name)}</td><td>${m.inFirst ? "✓" : "—"}</td><td>${m.inLast === null ? "未知" : m.inLast ? "✓" : "—"}</td><td>${esc(m.state)}</td></tr>`,
+      )
+      .join("")}</tbody></table></div>
+  </section>`;
+}
+function applyModuleFilter() {
+  const q = ($("#mod-search")?.value || "").trim().toLowerCase();
+  const only = !!$("#mod-changes")?.checked;
+  document.querySelectorAll(".module-table tbody tr").forEach((row) => {
+    const name = row.dataset.name || "";
+    const diff = row.dataset.diff === "1";
+    row.hidden = (!!q && !name.includes(q)) || (only && !diff);
+  });
+}
+
 function report() {
   let inTable = false,
     html = "";
@@ -325,10 +553,14 @@ function showResult() {
     <button class="outline" disabled>${icon("play")}启动 Frida</button>
     <small>完成静态分析后可用</small></div>`
     : tab === 0
-      ? sections() + imports() + records(c, !!model)
+      ? sections() + imports() + watchPanel() + records(c, !!model)
       : tab === 1
-        ? records(c, !!model) + dynamic()
-        : report();
+        ? watchPanel() + records(c, !!model) + dynamic()
+        : tab === 2
+          ? report()
+          : tab === 3
+            ? testsPanel()
+            : testPagePanel();
 }
 function intro() {
   if (!c)
@@ -359,7 +591,7 @@ function assistant() {
     <div class="messages" aria-live="polite">${intro()}</div>
     <div class="compose">
     ${c ? `<div class="suggestions"><button data-act="deps">${icon("link")}分析依赖</button><button data-act="explain">${icon("layers")}解读区段</button><button data-act="advance">${pendingReport() ? "查看观测" : c.report ? "查看报告" : "继续验证"} ${icon("arrow")}</button></div>` : ""}
-    <form><textarea maxlength="4000" data-case="${esc(c?.id)}" rows="2" aria-label="向 Pi 提问" placeholder="${pendingReport() ? "描述刚才的操作、结果或已脱敏日志…" : c ? "输入问题，或说「查看报告」…" : "可以先写下问题，选择程序后再发送…"}"></textarea>
+    <form><textarea maxlength="4000" data-case="${esc(c?.id)}" rows="2" aria-label="向 Pi 提问" placeholder="${pendingReport() ? (live() ? "描述操作或已脱敏日志，也可说「我要分析导出功能」开始观察…" : "描述刚才的操作、结果或已脱敏日志…") : c ? "输入问题，或说「查看报告」…" : "可以先写下问题，选择程序后再发送…"}"></textarea>
     <div class="row"><button class="muted" type="button" data-act="settings">${esc(model ? modelName() : "本地问答 · 连接模型")}</button><span class="spacer"></span><button class="primary send" type="submit" title="${c ? "发送" : "请先选择程序"}" aria-label="发送" ${c ? "" : "disabled"}>${icon("up")}</button></div></form>
     </div>
   </section>`;
@@ -387,6 +619,7 @@ function showChat() {
     pick: "选择文件",
     resume: "恢复任务",
     settings: "配置模型",
+    watch: "查看功能观察",
   };
   $("#chat").innerHTML = chat
     .map(({ q, a, action, source, time, pending, error, recording }, index) => {
@@ -538,13 +771,28 @@ modal.addEventListener("cancel", (e) => {
 });
 let polling = false;
 let answering = false;
+const watchSignature = (w) =>
+  JSON.stringify(w, (k, v) => (k === "lastSampleAt" || k === "currentSample" || k === "validSamples" ? undefined : v));
+function updateWatchCounters() {
+  const a = data.watch?.active;
+  if (!a) return;
+  if ($("#watch-range")) $("#watch-range").textContent = `采样 #${a.startSample}–#${a.currentSample}`;
+  if ($("#watch-samples")) $("#watch-samples").textContent = `有效采样 ${a.validSamples} 次`;
+  if ($("#watch-updated"))
+    $("#watch-updated").textContent = "最后更新 " + (a.lastSampleAt ? new Date(a.lastSampleAt).toLocaleTimeString("zh-CN", { hour12: false }) : "—");
+}
 function updateLive(result) {
   if (!live() || !result.dynamic) return;
   const diff = result.dynamic.samples - c.dynamic.samples;
   if (diff < 0) return;
   const changed = JSON.stringify(c.dynamic.last) !== JSON.stringify(result.dynamic.last);
+  const watchChanged = result.watch !== undefined && watchSignature(data.watch) !== watchSignature(result.watch);
   c.dynamic = result.dynamic;
   data.comparison = result.comparison;
+  if (result.watches) c.watches = result.watches;
+  if (result.idle) c.idle = result.idle;
+  if (result.watch !== undefined) data.watch = result.watch;
+  if (result.autoReview) c.autoReview = result.autoReview;
   if (result.phase !== c.phase) {
     c.phase = result.phase;
     const item = data.history.find((h) => h.id === c.id);
@@ -553,19 +801,20 @@ function updateLive(result) {
     return;
   }
   const badge = $(".live-badge");
-  badge.classList.remove("stale");
-  $("#live-count").textContent = c.dynamic.samples + " 次采样";
-  $("#sample-count").textContent = sampleText();
+  if (badge) badge.classList.remove("stale");
+  if ($("#live-count")) $("#live-count").textContent = c.dynamic.samples + " 次采样";
+  if ($("#sample-count")) $("#sample-count").textContent = sampleText();
   if ($("#elapsed")) $("#elapsed").textContent = c.dynamic.elapsed + " ms";
-  if (changed) {
+  updateWatchCounters();
+  if (changed || watchChanged) {
     const summary = document.createElement("div");
     summary.innerHTML = intro();
-    $(".summary").replaceWith(summary.firstElementChild);
-    if (tab === 1) {
-      const table = $("#result .scroll");
-      const offset = table?.scrollTop || 0;
+    $(".summary")?.replaceWith(summary.firstElementChild);
+    if (tab === 0 || tab === 1) {
+      const body = $(".inspector-body");
+      const offset = body?.scrollTop || 0;
       showResult();
-      $("#result .scroll").scrollTop = offset;
+      if (body) body.scrollTop = offset;
     }
   }
 }
@@ -610,13 +859,26 @@ async function ask(q) {
     chat = result.chat;
     c.chat = chat;
     updateLive(result);
-    if (result.features) {
-      c.features = result.features;
-      c.calls = result.calls;
-      const panel = $("#result .records");
-      if (panel) panel.outerHTML = records(c, !!model);
+    if (result.watches) c.watches = result.watches;
+    if (result.watch !== undefined) data.watch = result.watch;
+    if (result.autoReview) c.autoReview = result.autoReview;
+    const watchMoved = result.action === "watch";
+    if (result.features || watchMoved) {
+      c.features = result.features ?? c.features;
+      c.calls = result.calls ?? c.calls;
+      if (watchMoved) {
+        if (tab === 0 || tab === 1) {
+          const body = $(".inspector-body");
+          const offset = body?.scrollTop || 0;
+          showResult();
+          if (body) body.scrollTop = offset;
+        }
+      } else {
+        const panel = $("#result .records");
+        if (panel) panel.outerHTML = records(c, !!model);
+      }
     }
-    const page = { static: 0, dynamic: 1, report: 2 }[result.action];
+    const page = { static: 0, dynamic: 1, report: 2, watch: 1 }[result.action];
     if (typeof page === "number" && !narrow.matches) openPanel(page);
     const entry = data.history.find((item) => item.id === c.id);
     if (entry) entry.turns = chat.length;
@@ -635,8 +897,34 @@ async function ask(q) {
     $("textarea").focus({ preventScroll: true });
   }
 }
+async function toggleAutoReview(el) {
+  const enabled = el.checked;
+  el.disabled = true;
+  try {
+    const x = await api("auto-review", { id: c.id, enabled, model });
+    data = x;
+    c = x.record;
+    data.watch = x.watch ?? data.watch;
+    const body = $(".inspector-body");
+    const offset = body?.scrollTop || 0;
+    history();
+    render();
+    const next = $(".inspector-body");
+    if (next) next.scrollTop = offset;
+    toast(enabled ? "已开启变化时自动研判：仅在新变化组合时请求模型，关闭不影响采样。" : "已关闭变化时自动研判，本地采样继续。");
+  } catch (err) {
+    el.checked = !enabled;
+    el.disabled = false;
+    toast(err.message);
+  }
+}
 document.addEventListener("change", (e) => {
   if (e.target.id === "aiReview") $("#reviewOptions").hidden = !e.target.checked;
+  if (e.target.id === "mod-changes") applyModuleFilter();
+  if (e.target.id === "autoReview") toggleAutoReview(e.target);
+});
+document.addEventListener("input", (e) => {
+  if (e.target.id === "mod-search") applyModuleFilter();
 });
 $("#filter").oninput = history;
 document.addEventListener("submit", (e) => {
@@ -684,8 +972,8 @@ document.addEventListener("click", async (e) => {
   if (compactSidebar.matches && b.closest("aside") && a !== "search") document.body.classList.add("hide");
   if (a === "chatstep") {
     a = b.dataset.step;
-    if (["static", "dynamic", "report", "run"].includes(a)) {
-      openPanel({ static: 0, dynamic: 1, report: 2, run: 1 }[a]);
+    if (["static", "dynamic", "report", "run", "watch"].includes(a)) {
+      openPanel({ static: 0, dynamic: 1, report: 2, run: 1, watch: 1 }[a]);
       return;
     }
     if (a === "pick") a = "new";
@@ -710,6 +998,66 @@ document.addEventListener("click", async (e) => {
     const q = chat[Number(b.dataset.index)].q;
     chat = chat.filter((v, i) => i !== Number(b.dataset.index));
     ask(q);
+    return;
+  }
+  if (a === "tests-gen") {
+    const origin = b.dataset.origin === "local" ? "local" : "AI";
+    const label = origin === "AI" ? "AI 正在根据观测记录生成候选测试用例…" : "正在生成测试用例…";
+    await task(label, async () => {
+      const x = await api("tests-generate", { id: c.id, origin, ...(origin === "AI" ? { model } : {}) });
+      load(x, 3);
+      toast("测试用例已生成：" + (x.record.tests?.results.length ?? 0) + " 项。");
+    });
+    return;
+  }
+  if (a === "tests-run") {
+    const page = tab === 4 ? 4 : 3;
+    await task("正在按同一份记录重新测试（不会重新启动程序）…", async () => {
+      const x = await api("tests-run", { id: c.id });
+      load(x, page);
+      toast("已重新测试：只读取同一份记录，原始观测记录不变。");
+    });
+    return;
+  }
+  if (a === "dll-build") {
+    await task("正在编译托管类库与独立测试程序…", async () => {
+      try {
+        const x = await api("dll-build", { id: c.id });
+        load(x, 3);
+        toast(x.record.tests?.consistentWithJs ? "测试 DLL 已生成，独立测试程序核对结果一致。" : "测试 DLL 已生成。");
+      } catch (err) {
+        try {
+          load(await api("state", { id: c.id }), 3);
+        } catch {}
+        throw err;
+      }
+    });
+    return;
+  }
+  if (a === "open-test-page") {
+    if (!c || testReadinessReason()) return toast("任务完成观测后才能打开独立测试页。");
+    const win = window.open("about:blank", "_blank");
+    try {
+      const res = await api("test-page", { id: c.id });
+      if (win) {
+        try {
+          win.opener = null;
+        } catch {}
+        win.location.href = res.url;
+      } else {
+        try {
+          await navigator.clipboard.writeText(res.url);
+          toast("浏览器阻止了新窗口，测试页地址已复制到剪贴板（含任务凭据，请勿外传）。");
+        } catch {
+          toast("浏览器阻止了新窗口，请允许弹窗后重试。");
+        }
+      }
+    } catch (err) {
+      try {
+        win?.close();
+      } catch {}
+      toast(err.message);
+    }
     return;
   }
   if (a === "advance") {
@@ -813,7 +1161,9 @@ document.addEventListener("click", async (e) => {
       "使用 TracePi",
       `<p><strong>1　静态分析</strong><br>点击「新建分析」选择本机 EXE（最大 128 MiB）。此阶段只读取文件。点击色块定位区段，展开导入库查看符号。</p>
   <p><strong>2　动态验证</strong><br>在分析面板核对路径，确认程序可信后点击「确认运行并启动 Frida」。启动后可边操作程序边提问。点击「停止并生成报告」结束观测，默认保留程序运行。未知程序请在隔离虚拟机内分析。</p>
-  <p><strong>逆向报告</strong><br>手动停止后保存到项目 cases 目录，可预览或导出 Markdown。第三步和第四步为预留位置，不影响报告生成。</p><p>在中间连续提问，右侧可切换静态分析、Frida 观测和报告。试试“查看依赖摘要”“继续验证”“下载报告”。模型设置支持 OpenAI 和 Anthropic 接口，未连接时使用本地规则。</p>`,
+  <p><strong>3　持续功能观察</strong><br>Frida 观测中，在聊天里说出想研究的功能，例如“我要分析导出 PDF 功能”。工作台立即取新快照作为基线，之后后台持续采样并把相邻快照的模块差异写入功能观察表（时间相关，待验证，不等于函数调用）。说“重点看打印相关的变化”可生成新版筛选规则，“再测一次导出 PDF”归档新一轮，“现在分析打印功能”切换目标，“这项操作完成了”结束当前时段并保留 Frida 会话。周期约 2 秒，与页面是否打开无关。</p>
+  <p><strong>4　测试与 DLL、测试页面</strong><br>手动完成观测后，在“03 测试与 DLL”从同一份记录生成测试用例（AI 提案或本地默认），结果分为通过、有差异、证据不足；还可把固定的比较规则编译为托管类库 TracePiChecks.dll 与独立测试程序。“04 测试页面”可打开只读独立测试页，支持模块搜索与“仅看变化”筛选。</p>
+  <p><strong>逆向报告</strong><br>手动停止后保存到项目 cases 目录，可预览或导出 Markdown，报告会附上功能观察与测试结果。</p><p>在中间连续提问，右侧可切换静态分析、Frida 观测、报告、测试与独立测试页。试试“查看依赖摘要”“继续验证”“下载报告”。模型设置支持 OpenAI 和 Anthropic 接口，未连接时使用本地规则。</p>`,
     );
 });
 try {

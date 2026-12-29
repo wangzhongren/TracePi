@@ -22,7 +22,18 @@ import {
 } from "./.pi/extensions/reverse.ts";
 import { ModelSettings } from "./models.mjs";
 import { recordTurn } from "./recorder.mjs";
-import { dialogue, promptFor, instruction, localReply, nextStep } from "./conversation.mjs";
+import { dialogue, promptFor, instruction, localReply, nextStep, watchIntent, rulePrompt } from "./conversation.mjs";
+import {
+  watchSummary,
+  parseRuleAnswer,
+  assessmentBrief,
+  parseAssessment,
+  endReasonLabels,
+  ruleView,
+  activeWatch,
+} from "./watch.ts";
+import { testReadiness, testPagePayload, assessmentPrompt } from "./testing.ts";
+import { attachTestStream } from "./stream.ts";
 
 export async function createPi(flow, settings = new ModelSettings(join(root, ".local"))) {
   let selected, suggestion;
@@ -109,7 +120,9 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
     get suggestion() {
       return suggestion;
     },
-    async ask(c, question, model) {
+    // mode: "chat" (default) keeps dialogue history and recording instructions;
+    // "rule" / "tests" / "assess" are task-directed data requests without history.
+    async ask(c, question, model, mode = "chat") {
       suggestion = undefined;
       const custom = model.startsWith("custom:")
         ? await settings.install(session.modelRuntime, model.slice(7))
@@ -117,12 +130,12 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
       const choice = custom?.choice ?? available.find((m) => key(m) === model);
       if (!choice) throw Error("请在模型设置中配置可用的服务。");
       session.agent.reset();
-      prior = dialogue(c, choice);
+      prior = mode === "chat" ? dialogue(c, choice) : [];
       await session.setModel(choice);
       selected = c;
       const timeout = setTimeout(() => void session.abort(), 90000);
       try {
-        await session.prompt(promptFor(c, question));
+        await session.prompt(promptFor(c, question, mode));
         const last = session.messages.at(-1);
         if (last?.role !== "assistant" || last.stopReason === "error" || last.stopReason === "aborted")
           throw Error("模型请求失败或超时，请检查 Pi 的模型连接。");
@@ -142,7 +155,7 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
   };
 }
 
-export async function start({ dir, port = 0, open = false, settingsDir } = {}) {
+export async function start({ dir, port = 0, open = false, settingsDir, sampleInterval = 2000 } = {}) {
   const flow = new Workflow(dir);
   const settings = new ModelSettings(settingsDir ?? (dir ? join(dir, ".settings") : join(root, ".local")));
   const pi = await createPi(flow, settings);
@@ -155,9 +168,20 @@ export async function start({ dir, port = 0, open = false, settingsDir } = {}) {
   const token = randomUUID();
   let origin,
     busy = false;
+  // All model requests share one Pi session: run them strictly one at a time.
+  let modelChain = Promise.resolve();
+  const askModel = (c, question, model, mode = "chat") => {
+    const run = modelChain.then(() => pi.ask(c, question, model, mode));
+    modelChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
   const state = (c) => ({
     record: c,
     comparison: c ? compare(c) : null,
+    watch: c ? watchSummary(c) : null,
     active: flow.current?.id,
     history: flow.history(),
     models: pi.models,
@@ -165,6 +189,277 @@ export async function start({ dir, port = 0, open = false, settingsDir } = {}) {
     preferred: pi.preferred,
     demo: existsSync(demo),
   });
+
+  // 第二阶段：根据对话意图驱动的观察规则请求。每次请求绑定任务、观察编号、规则版本与采样截止编号。
+  async function requestRule(caseId, watchId, model, request) {
+    const before = flow.read(caseId);
+    const watch = (before.watches ?? []).find((w) => w.watchId === watchId);
+    if (!watch || watch.status !== "active")
+      return { ok: false, message: "观察已切换或结束，已丢弃过期的规则响应。", source: "工作台" };
+    const boundRevision = watch.rules.at(-1)?.revision ?? 0;
+    const cutoffSample = before.dynamic?.samples ?? 0;
+    let text;
+    try {
+      text = await askModel(before, rulePrompt(before, watch, request), model, "rule");
+    } catch {
+      flow.noteRuleError(caseId, watchId, boundRevision, "模型请求失败或超时");
+      return {
+        ok: false,
+        message: "模型请求失败或超时，继续使用上一版规则（第 " + boundRevision + " 版）。",
+        source: "工作台",
+      };
+    }
+    const parsed = parseRuleAnswer(text);
+    if (!parsed.ok) {
+      flow.noteRuleError(caseId, watchId, boundRevision, parsed.reason);
+      return {
+        ok: false,
+        message: "模型规则无效（" + parsed.reason + "），已保留上一版规则（第 " + boundRevision + " 版）。",
+        source: "工作台",
+      };
+    }
+    const applied = flow.applyWatchRule(caseId, {
+      watchId,
+      rule: parsed.rule,
+      source: "AI 规则 · " + modelLabel(model),
+      boundRevision,
+      cutoffSample,
+    });
+    if (!applied.ok) return { ok: false, message: applied.reason, source: "工作台" };
+    const rev = applied.revision;
+    return {
+      ok: true,
+      source: modelLabel(model),
+      message:
+        "AI 规则已生效：第 " +
+        rev.revision +
+        " 版，生效采样 #" +
+        rev.effectiveSample +
+        "，回算 #" +
+        rev.recomputeFrom +
+        "–#" +
+        rev.recomputeTo +
+        "，匹配 " +
+        applied.matched +
+        " 项" +
+        (applied.total && !applied.matched ? "（筛选未命中，仍保留全部原始变化）" : "") +
+        "。",
+    };
+  }
+
+  async function handleWatchIntent(question, c, intent, model) {
+    const id = c.id;
+    const latest = flow.read(id);
+    if (intent.type === "start" || intent.type === "retest") {
+      if (latest.phase === "observing") {
+        try {
+          const res = await flow.startWatch(id, intent.name, intent.type === "retest" ? "retest" : "start");
+          const w = res.watch;
+          if (!res.created) {
+            return {
+              a: `当前已在观察「${w.name}」第 ${w.round} 轮（基线采样 #${w.startSample}），继续采样中。`,
+              source: "工作台",
+            };
+          }
+          let text;
+          if (intent.type === "retest") {
+            text =
+              `已归档「${w.name}」第 ${w.round - 1} 轮，以新基线（采样 #${w.startSample}）开始第 ${w.round} 轮，仍关联同一份功能文档。可以开始操作。` +
+              (res.ended && res.ended.name !== w.name
+                ? ` 已封存「${res.ended.name}」第 ${res.ended.round} 轮（${endReasonLabels[res.ended.endReason] ?? ""}）。`
+                : "");
+          } else {
+            text = `正在观察「${w.name}」，可以开始操作。第 ${w.round} 轮，基线采样 #${w.startSample}，已用内置比较规则开始采样。`;
+            if (res.ended)
+              text += ` 已封存「${res.ended.name}」第 ${res.ended.round} 轮（${endReasonLabels[res.ended.endReason] ?? "切换目标"}）。`;
+          }
+          let source = "工作台";
+          if (model) {
+            const rule = await requestRule(
+              id,
+              w.watchId,
+              model,
+              `用户表达了观察目标：“${intent.name}”。请为该功能生成一版分析规则：保留 changes，必要时加入与该功能相关的 select 或 imports 步骤。`,
+            );
+            text += "\n" + rule.message;
+            if (rule.ok) source = rule.source;
+          }
+          return { a: text, source };
+        } catch (e) {
+          return { a: "无法开始观察：" + (e instanceof Error ? e.message : String(e)), source: "工作台" };
+        }
+      }
+      if (latest.phase === "static" || latest.phase === "failed") {
+        if (intent.type === "retest")
+          return { a: "Frida 尚未运行，无法重新测试。确认运行并启动 Frida 后再试。", source: "工作台" };
+        try {
+          const res = flow.queueWatch(id, intent.name);
+          return {
+            a: `已记录观察目标「${res.watch.name}」，等待启动。确认运行并启动 Frida 并取得有效快照后才会开始观察。`,
+            source: "工作台",
+          };
+        } catch (e) {
+          return { a: "无法记录观察目标：" + (e instanceof Error ? e.message : String(e)), source: "工作台" };
+        }
+      }
+      if (latest.phase === "ended")
+        return {
+          a: "Frida 观测已结束，无法开始新的功能观察。请先查看或生成报告；如需继续观察，请重新运行程序。",
+          source: "工作台",
+        };
+      return { a: "任务已完成，不能再开始功能观察。可以生成报告查看已有记录与测试。", source: "工作台" };
+    }
+    if (intent.type === "focus") {
+      const watch = activeWatch(latest);
+      if (!watch || latest.phase !== "observing")
+        return { a: "当前没有正在观察的功能目标。先说出想研究的功能，再调整关注点。", source: "工作台" };
+      if (model) {
+        const rule = await requestRule(
+          id,
+          watch.watchId,
+          model,
+          `用户希望在同一观察中调整关注点，原话：“${question}”。请生成新版规则：保留 changes 步骤，并用 select 的 contains 列出与关注点相关的普通子串（例如模块名片段）。`,
+        );
+        if (!rule.ok) return { a: rule.message, source: "工作台" };
+        const after = flow.read(id);
+        const w = (after.watches ?? []).find((x) => x.watchId === watch.watchId);
+        const view = w ? ruleView(after, w) : null;
+        return {
+          a:
+            `已在「${watch.name}」中更新新版筛选规则（第 ${view.revision} 版，${view.source}，生效采样 #${view.effectiveSample}，回算 #${view.recomputeFrom}–#${view.recomputeTo}）。` +
+            `筛选词：${view.selectTerms.join("、") || "无"}，匹配 ${view.matchedCount} 项。` +
+            (view.total && !view.matchedCount ? "筛选未命中，仍保留全部原始变化。" : "已发生的变化全部保留。"),
+          source: rule.source,
+        };
+      }
+      const rule = { version: 1, steps: [{ op: "changes" }, { op: "select", contains: intent.terms }] };
+      const applied = flow.applyWatchRule(id, { watchId: watch.watchId, rule, source: "本地规则" });
+      if (!applied.ok) return { a: applied.reason, source: "工作台" };
+      const rev = applied.revision;
+      const view = ruleView(applied.record, activeWatch(applied.record) ?? watch);
+      return {
+        a:
+          `已在「${watch.name}」中更新新版筛选规则（第 ${rev.revision} 版，本地规则，生效采样 #${rev.effectiveSample}，回算 #${rev.recomputeFrom}–#${rev.recomputeTo}）。` +
+          `筛选词：${view.selectTerms.join("、")}，匹配 ${applied.matched} 项。` +
+          (applied.total && !applied.matched ? "筛选未命中，仍保留全部原始变化。" : "已发生的变化全部保留。"),
+        source: "工作台",
+      };
+    }
+    if (intent.type === "complete") {
+      if (latest.phase !== "observing") return { a: "当前没有正在运行的功能观察时段。", source: "工作台" };
+      const res = flow.endWatch(id, "completed");
+      if (!res.watch) return { a: "当前没有正在观察的功能目标，等待下一个功能。", source: "工作台" };
+      const w = res.watch;
+      return {
+        a: `已结束「${w.name}」第 ${w.round} 轮的观察时段（采样 #${w.startSample}–#${w.endSample}），保留 Frida 会话，等待下一个功能。`,
+        source: "工作台",
+      };
+    }
+    return { a: "未识别的观察指令。", source: "工作台" };
+  }
+
+  // 第二阶段：变化时自动研判（可选）。仅在出现新的变化组合时触发，合并并发请求；关闭不影响持续采样。
+  let autoBusy = false,
+    autoRerun = false,
+    autoSig = "";
+  async function maybeAutoReview() {
+    const c0 = flow.current;
+    if (!c0 || c0.phase !== "observing" || !c0.autoReview?.enabled) return;
+    if (busy) return;
+    const watch = activeWatch(c0);
+    if (!watch || !watch.changes.length) return;
+    const model = c0.autoReview.modelKey;
+    if (!model || model !== settings.data.active || !validModel(model)) return;
+    const rev = watch.rules.at(-1)?.revision ?? 0;
+    const sig = [
+      c0.id,
+      watch.watchId,
+      rev,
+      watch.changes
+        .map((ch) => ch.direction + ":" + ch.module.toLowerCase())
+        .sort()
+        .join(","),
+    ].join("|");
+    if (sig === autoSig) return;
+    if (autoBusy) {
+      autoRerun = true;
+      return;
+    }
+    autoBusy = true;
+    try {
+      if (!flow.noteAssessmentRequest(c0.id, model)) return;
+      const label = modelLabel(model);
+      const now = flow.read(c0.id);
+      const current = activeWatch(now);
+      if (!current || current.watchId !== watch.watchId) return;
+      const brief = assessmentBrief(now, current);
+      const binding = {
+        watchId: watch.watchId,
+        revision: rev,
+        cutoffSample: now.dynamic?.samples ?? 0,
+        model: label,
+        modelKey: model,
+      };
+      const text = await askModel(now, assessmentPrompt(brief), model, "assess");
+      const parsed = parseAssessment(text);
+      if (!parsed) {
+        flow.noteAssessmentFailure(c0.id, model, "模型没有返回可解析的研判。");
+        return;
+      }
+      if (flow.applyAssessment(c0.id, binding, parsed)) autoSig = sig;
+    } catch {
+      flow.noteAssessmentFailure(c0.id, model, "模型请求失败或超时，仅影响研判，采样继续。");
+    } finally {
+      autoBusy = false;
+      if (autoRerun) {
+        autoRerun = false;
+        setTimeout(() => void maybeAutoReview(), 0);
+      }
+    }
+  }
+
+  // 本地服务唯一的采样循环：不依赖页面，多开页面不会增加采样次数，上一轮未返回时不叠加。
+  let sampling = false,
+    samplerClosed = false;
+  const sampleTimer =
+    sampleInterval > 0
+      ? setInterval(async () => {
+          if (samplerClosed || sampling) return;
+          const c = flow.current;
+          if (!c || c.phase !== "observing" || flow.busy) return;
+          sampling = true;
+          try {
+            await flow.refresh(c.id);
+            void maybeAutoReview();
+          } catch {
+            /* Transient sampling errors are surfaced by the next capture. */
+          } finally {
+            sampling = false;
+          }
+        }, sampleInterval)
+      : null;
+  sampleTimer?.unref?.();
+
+  // 第四阶段：独立测试页的短期访问凭据（仅内存保存）。
+  const testKeys = new Map();
+  function issueTestKey(id) {
+    const nowMs = Date.now();
+    for (const [k, v] of testKeys) if (nowMs - v.created > 24 * 3600 * 1000) testKeys.delete(k);
+    while (testKeys.size >= 64) testKeys.delete(testKeys.keys().next().value);
+    const key = randomUUID();
+    testKeys.set(key, { id, created: nowMs });
+    return key;
+  }
+  function validTestKey(key, id) {
+    const entry = testKeys.get(key);
+    if (!entry || entry.id !== id) return false;
+    if (Date.now() - entry.created > 24 * 3600 * 1000) {
+      testKeys.delete(key);
+      return false;
+    }
+    return true;
+  }
+
   async function action(a) {
     if (a.op === "state") {
       if (flow.pending && a.id && a.id !== flow.current.id) throw Error("请先停止当前观测并生成报告。");
@@ -175,7 +470,15 @@ export async function start({ dir, port = 0, open = false, settingsDir } = {}) {
     }
     if (a.op === "poll") {
       const c = await flow.refresh(a.id);
-      return { phase: c.phase, dynamic: c.dynamic, comparison: compare(c) };
+      return {
+        phase: c.phase,
+        dynamic: c.dynamic,
+        comparison: compare(c),
+        watches: c.watches,
+        idle: c.idle,
+        watch: watchSummary(c),
+        autoReview: c.autoReview,
+      };
     }
     if (busy) throw Error("工作台正忙，请稍后再试。");
     busy = true;
@@ -184,6 +487,7 @@ export async function start({ dir, port = 0, open = false, settingsDir } = {}) {
         case "settings": {
           const updated = await settings.update(a.config, pi.models);
           flow.cancelReview();
+          flow.disableAutoReview();
           return updated;
         }
         case "probe":
@@ -213,7 +517,7 @@ export async function start({ dir, port = 0, open = false, settingsDir } = {}) {
             ? {
                 model: modelLabel(a.model),
                 goal: a.goal.trim() || "核对直接依赖与运行时模块",
-                ask: (record, prompt) => pi.ask(record, prompt, a.model),
+                ask: (record, prompt) => askModel(record, prompt, a.model, "rule"),
               }
             : undefined;
           return state(await flow.observe(a.id, a.sha, review));
@@ -223,6 +527,18 @@ export async function start({ dir, port = 0, open = false, settingsDir } = {}) {
           const c = await flow.finish(a.id, a.closeTarget === true);
           selectedId = c.id;
           return state(c);
+        }
+        case "auto-review": {
+          if (typeof a.enabled !== "boolean") throw Error("参数无效。");
+          if (flow.current?.id !== a.id) throw Error("只能为正在观测的活动任务开启自动研判。");
+          if (a.enabled) {
+            if (!a.model || !validModel(a.model) || a.model !== settings.data.active)
+              throw Error("请先连接模型并保持当前模型设置。");
+            if (flow.current.phase !== "observing") throw Error("Frida 观测中才能开启变化时自动研判。");
+            flow.setAutoReview(a.id, true, modelLabel(a.model), a.model);
+            void maybeAutoReview();
+          } else flow.setAutoReview(a.id, false);
+          return state(flow.read(a.id));
         }
         case "feature":
           return { features: flow.saveFeature(a.id, a.doc) };
@@ -248,28 +564,82 @@ export async function start({ dir, port = 0, open = false, settingsDir } = {}) {
             source = "工作台";
           let patch;
           if (!reply) {
-            source = model ? modelLabel(model) : "本地问答";
-            const answer = model ? await pi.ask(c, q, model) : localReply(c, q);
-            const turn = recordTurn(flow.read(a.id), q, answer, !!model, Date.now(), c.dynamic);
-            patch = turn.patch;
-            reply = {
-              a: turn.answer,
-              recording: turn.recording,
-              action: model ? nextStep(c, pi.suggestion, active) : undefined,
-            };
+            const intent = watchIntent(q, c);
+            if (intent) {
+              const out = await handleWatchIntent(q, c, intent, model);
+              reply = { a: out.a, action: "watch" };
+              source = out.source || "工作台";
+            } else {
+              source = model ? modelLabel(model) : "本地问答";
+              const answer = model ? await askModel(c, q, model, "chat") : localReply(flow.read(a.id), q);
+              const answerRecord = flow.read(a.id);
+              const turn = recordTurn(answerRecord, q, answer, !!model, Date.now(), answerRecord.dynamic);
+              patch = turn.patch;
+              reply = {
+                a: turn.answer,
+                recording: turn.recording,
+                action: model ? nextStep(c, pi.suggestion, active) : undefined,
+              };
+            }
           }
           const item = { q, ...reply, source, phase: c.phase, time: Date.now() };
           const latest = flow.read(a.id);
           const record = flow.saveChat({ ...latest, ...patch }, [...(latest.chat ?? []), item]);
+          const watch = watchSummary(record);
+          void maybeAutoReview();
           return {
             ...patch,
+            record,
             chat: record.chat,
             answer: item.a,
             action: item.action,
             phase: record.phase,
             dynamic: record.dynamic,
             comparison: compare(record),
+            watches: record.watches,
+            idle: record.idle,
+            watch,
+            autoReview: record.autoReview,
+            features: record.features,
+            calls: record.calls,
           };
+        }
+        case "tests-generate": {
+          const c = flow.read(a.id);
+          const ready = testReadiness(c);
+          if (!ready.ok) throw Error(ready.reason);
+          const origin = a.origin === "AI" ? "AI" : "local";
+          if (origin === "AI" && (!a.model || !validModel(a.model) || a.model !== settings.data.active))
+            throw Error("请先连接模型并保持当前模型设置。");
+          const result = await flow.generateTests(a.id, {
+            origin,
+            ...(origin === "AI"
+              ? {
+                  model: modelLabel(a.model),
+                  ask: (record, prompt) => askModel(record, prompt, a.model, "tests"),
+                }
+              : {}),
+          });
+          if (selectedId && selectedId !== a.id) throw Error("任务已切换，已丢弃过期的候选测试用例。");
+          pushTest(a.id);
+          return state(result.record);
+        }
+        case "tests-run": {
+          const { record } = flow.runTests(a.id);
+          pushTest(a.id);
+          return state(record);
+        }
+        case "dll-build": {
+          const { record } = flow.buildTestDll(a.id);
+          pushTest(a.id);
+          return state(record);
+        }
+        case "test-page": {
+          const c = flow.read(a.id);
+          const ready = testReadiness(c);
+          if (!ready.ok) throw Error(ready.reason);
+          const key = issueTestKey(c.id);
+          return { url: origin + "/test/" + c.id + "?key=" + key, key };
         }
         default:
           throw Error("未知操作");
@@ -278,13 +648,15 @@ export async function start({ dir, port = 0, open = false, settingsDir } = {}) {
       busy = false;
     }
   }
+
+  let stream;
+  const pushTest = (caseId) => stream?.publish(caseId);
   const server = createServer(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader(
-      "Content-Security-Policy",
-      "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-    );
+    const csp =
+      "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+    res.setHeader("Content-Security-Policy", csp);
     res.setHeader("Referrer-Policy", "no-referrer");
     const fail = (status, error) => {
       res.writeHead(status, { "Content-Type": "application/json" });
@@ -292,7 +664,9 @@ export async function start({ dir, port = 0, open = false, settingsDir } = {}) {
     };
     try {
       if ("http://" + req.headers.host !== origin) return fail(403, "无效来源");
-      const download = /^\/report\/([a-f0-9-]{36})\.md$/.exec(req.url);
+      const pathname = (req.url ?? "/").split("?")[0];
+      const query = new URL(req.url ?? "/", origin || "http://127.0.0.1").searchParams;
+      const download = /^\/report\/([a-f0-9-]{36})\.md$/.exec(pathname);
       if (req.method === "GET" && download) {
         if (req.headers["sec-fetch-site"] !== "same-origin") return fail(403, "请从本地工作台下载");
         const c = flow.read(download[1]);
@@ -303,11 +677,36 @@ export async function start({ dir, port = 0, open = false, settingsDir } = {}) {
         });
         return res.end(c.report);
       }
+      // 第四阶段：独立测试页与只读结果数据（需任务访问凭据）。
+      const page = /^\/test\/([a-f0-9-]{36})$/.exec(pathname);
+      if (req.method === "GET" && page) {
+        if (!validTestKey(query.get("key") || "", page[1]))
+          return fail(403, "测试页访问凭据无效或已过期，请从工作台重新打开测试页。");
+        const html = readFileSync(join(root, "ui", "testpage.html"), "utf8");
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy":
+            "default-src 'self'; connect-src 'self' ws://" +
+            req.headers.host +
+            "; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        });
+        return res.end(html);
+      }
+      const testData = /^\/test-data\/([a-f0-9-]{36})$/.exec(pathname);
+      if (req.method === "GET" && testData) {
+        if (!validTestKey(query.get("key") || "", testData[1]))
+          return fail(403, "测试页访问凭据无效或已过期。");
+        const site = req.headers["sec-fetch-site"];
+        if (site && !["same-origin", "none"].includes(String(site))) return fail(403, "请从本地测试页读取");
+        const c = flow.read(testData[1]);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        return res.end(JSON.stringify(testPagePayload(c)));
+      }
       if (
         req.method === "GET" &&
-        ["/", "/style.css", "/ui.js", "/records.js", "/logo.svg"].includes(req.url)
+        ["/", "/style.css", "/ui.js", "/records.js", "/logo.svg", "/testpage.js", "/testpage.css"].includes(pathname)
       ) {
-        const path = req.url === "/" ? "index.html" : req.url.slice(1);
+        const path = pathname === "/" ? "index.html" : pathname.slice(1);
         const type = { html: "text/html", css: "text/css", js: "text/javascript", svg: "image/svg+xml" }[
           path.split(".").pop()
         ];
@@ -316,7 +715,7 @@ export async function start({ dir, port = 0, open = false, settingsDir } = {}) {
         res.end(content.replace("__LOCAL_TOKEN__", token));
         return;
       }
-      if (req.method !== "POST" || req.url !== "/api") return fail(404, "无效地址");
+      if (req.method !== "POST" || pathname !== "/api") return fail(404, "无效地址");
       if (
         req.headers.origin !== origin ||
         req.headers["x-tracepi"] !== token ||
@@ -346,7 +745,24 @@ export async function start({ dir, port = 0, open = false, settingsDir } = {}) {
       );
     }
   });
-  server.once("close", () => flow.disconnect());
+  stream = attachTestStream({
+    server,
+    path: "/ws/test",
+    authorize: (url, req) => {
+      if (req.headers.origin !== origin) return { ok: false, reason: "无效来源" };
+      const id = url.searchParams.get("case") || "";
+      const key = url.searchParams.get("key") || "";
+      if (!/^[a-f0-9-]{36}$/.test(id) || !validTestKey(key, id)) return { ok: false, reason: "无效凭据" };
+      return { ok: true, caseId: id };
+    },
+    snapshot: (caseId) => testPagePayload(flow.read(caseId)),
+  });
+  server.once("close", () => {
+    samplerClosed = true;
+    if (sampleTimer) clearInterval(sampleTimer);
+    stream?.close();
+    flow.disconnect();
+  });
   await new Promise((ok, fail) => server.once("error", fail).listen(port, "127.0.0.1", ok));
   origin = "http://127.0.0.1:" + server.address().port;
   console.log("TracePi  " + origin + "  ·  关闭此窗口或按 Ctrl+C 停止服务");

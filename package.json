@@ -8,7 +8,7 @@
   },
   "scripts": {
     "start": "node start.mjs",
-    "check": "tsc --strict --skipLibCheck --noEmit --module nodenext --target es2022 .pi/extensions/reverse.ts && node --check start.mjs && node --check models.mjs && node --check conversation.mjs && node --check recorder.mjs && node --check ui/ui.js && node --check ui/records.js",
+    "check": "tsc --strict --skipLibCheck --noEmit --allowImportingTsExtensions --module nodenext --target es2022 .pi/extensions/reverse.ts stream.ts && node --check start.mjs && node --check models.mjs && node --check conversation.mjs && node --check recorder.mjs && node --check ui/ui.js && node --check ui/records.js && node --check ui/testpage.js",
     "pi": "pi --no-approve --no-extensions --no-mcp --no-prompt-templates --no-skills --no-context-files --no-builtin-tools -e ./.pi/extensions/reverse.ts --skill ./.pi/skills/reverse",
     "test": "node --test test/*.test.mjs"
   },

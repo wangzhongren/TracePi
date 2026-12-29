@@ -77,6 +77,7 @@ function pendingFeatures(c) {
 export function records(c, ai) {
   const names = documents(c);
   const calls = c.calls ?? [];
+  const watches = c.watches ?? [];
   const waiting = pendingFeatures(c);
   const active = c.dynamic && !c.report;
   const mode = ai ? "AI 自动整理" : "本地自动整理";
@@ -87,7 +88,8 @@ export function records(c, ai) {
         .map((name, i) => {
           const doc = c.features?.find((f) => f.name === name);
           const count = calls.filter((r) => r.feature === name).length;
-          return `<div class="feature-row"><span><b>${esc(name)}</b><small>${esc(doc?.source ?? (doc ? "手动记录" : "待补充文档"))} · ${count ? count + " 条调用" : "调用待验证"}</small></span>
+          const rounds = watches.filter((w) => w.name === name).length;
+          return `<div class="feature-row"><span><b>${esc(name)}</b><small>${esc(doc?.source ?? (doc ? "手动记录" : "待补充文档"))} · ${count ? count + " 条调用" : "调用待验证"}${rounds ? " · 观察 " + rounds + " 轮" : ""}</small></span>
         ${doc || !c.report ? button("doc", doc ? "查看" : "补充", i) : ""}
         ${doc ? button("md", "导出", i) : ""}</div>`;
         })
@@ -98,6 +100,12 @@ export function records(c, ai) {
     ${calls.length || waiting.length ? button("table", "查看表格") : ""}</div>
     ${active ? `<p>对话中的明确调用日志会自动入表。仅有操作描述时标为待验证。${ai ? "聊天内容会发送给所选模型，请先脱敏。" : "连接模型后可由 AI 归纳。"}</p>` : ""}
     ${c.report ? "" : `<details><summary>手动补充与导入</summary><div class="record-actions">${button("new-doc", "新建文档")}${active ? button("new-call", "记录调用") + button("import", "导入 JSON") : ""}</div></details>`}
+    <div class="card-head"><h2>功能观察</h2><span class="count">${watches.length}</span><span class="spacer"></span>${watches.length ? button("watch-csv", "导出观察 CSV") : ""}</div>
+    ${
+      watches.length
+        ? `<p>共 ${watches.length} 轮观察，记录 ${watches.reduce((n, w) => n + (w.changes?.length ?? 0), 0)} 项模块变化。功能观察与函数调用分开导出；变化只说明采样时刻的列表差异（时间相关，待验证），不计入调用次数。</p>`
+        : `<p>Frida 观测中说出想研究的功能即可开始持续观察；模块变化单独列在这里，不混入调用记录。</p>`
+    }
     </section>`;
 }
 function fieldForm(fields, values, names, readOnly) {
@@ -169,6 +177,67 @@ export function bindRecords({ current, api, refresh, toast }) {
           }),
         ],
         "modules-" + key,
+      );
+    }
+    if (op === "watch-csv") {
+      const dirText = { appeared: "新出现", disappeared: "不再出现" };
+      const statusText = { pending: "等待启动", active: "观察中", ended: "已结束" };
+      const endText = {
+        completed: "操作完成",
+        switched: "切换目标",
+        restarted: "重新测试归档",
+        stopped: "手动停止观测",
+        exited: "程序自行退出",
+        disconnected: "观测连接中断",
+        interrupted: "服务重启中断",
+        failed: "观测失败",
+      };
+      return csv(
+        [
+          [
+            "功能",
+            "轮次",
+            "观察编号",
+            "状态",
+            "结束原因",
+            "开始采样",
+            "结束采样",
+            "模块",
+            "变化",
+            "首次采样",
+            "末次采样",
+            "次数",
+            "静态同名导入",
+            "基线已存在",
+            "规则版本",
+            "规则来源",
+            "结论",
+          ],
+          ...(c.watches ?? []).flatMap((w) => {
+            const baseline = new Set((w.baseline ?? []).map((n) => n.toLowerCase()));
+            const rev = (w.rules ?? []).at(-1);
+            return (w.changes ?? []).map((ch) => [
+              w.name,
+              w.round,
+              w.watchId,
+              statusText[w.status] ?? w.status,
+              endText[w.endReason] ?? w.endReason ?? "",
+              w.startSample,
+              w.endSample ?? "",
+              ch.module,
+              dirText[ch.direction] ?? ch.direction,
+              ch.firstSample,
+              ch.lastSample,
+              ch.count,
+              ch.directImport ? "是" : "否",
+              baseline.has(ch.module.toLowerCase()) ? "是" : "否",
+              rev?.revision ?? "",
+              rev?.source ?? "",
+              ch.direction === "appeared" ? "同期变化，待验证" : "仅说明快照差异",
+            ]);
+          }),
+        ],
+        "watch-" + key,
       );
     }
     if (op === "csv")
