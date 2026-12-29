@@ -23,6 +23,14 @@ body {
   display: flex;
   flex-direction: column;
 }
+body.embedded header,
+body.embedded footer {
+  display: none;
+}
+body.embedded main {
+  max-width: none;
+  padding-top: 12px;
+}
 header {
   position: sticky;
   top: 0;

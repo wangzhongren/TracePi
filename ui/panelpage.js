@@ -1,6 +1,10 @@
-// 独立控制面板页面：左侧菜单选择操作，中间上方是描述、输入框与执行按钮，中间下方是返回结果；
+// 控制面板页面：左侧菜单选择操作，中间上方是描述、输入框与执行按钮，中间下方是返回结果；
 // 最右侧上方是最新收到的消息内容，下方是滚动日志。通过绑定任务与脚本编号的访问凭据读取数据、提交操作，并用 SSE 接收日志。
+// 在控制台窗口中作为同源 iframe 加载时隐藏页头页脚，并把标题与运行状态通知给标签页宿主。
 const $ = (s) => document.querySelector(s);
+const embedded = window.parent !== window;
+if (embedded) document.body.classList.add("embedded");
+let postedHostState = "";
 const esc = (value) =>
   String(value ?? "").replace(
     /[&<>"']/g,
@@ -91,8 +95,21 @@ function setConn(text, cls) {
   el.textContent = text;
   el.className = "conn " + (cls || "");
 }
+function postHostState(title, running, error, fatal) {
+  if (!embedded) return;
+  const sig = JSON.stringify([title, running, error, fatal]);
+  if (sig === postedHostState) return;
+  postedHostState = sig;
+  try {
+    window.parent.postMessage(
+      { type: "tracepi-panel-state", caseId, scriptId, title, running, error, fatal },
+      location.origin,
+    );
+  } catch {}
+}
 
 function showFatal(message) {
+  postHostState("控制面板不可用", false, true, true);
   shellBuilt = false;
   menuSig = "";
   renderedLogCount = -1;
@@ -410,6 +427,7 @@ function update() {
   const status = $("#status");
   status.textContent = running ? "脚本运行中" : "脚本已停止";
   status.className = "badge " + (running ? "ok" : "");
+  postHostState(panel.title || "控制面板", running, !!script.error, false);
   const buttons = buttonsOf();
   if (!shellBuilt) {
     buildShell(script, panel);

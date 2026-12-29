@@ -1218,7 +1218,17 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         return res.end(JSON.stringify(testPagePayload(c)));
       }
-      // 独立控制面板页面与数据/操作/实时日志接口（凭任务+脚本绑定的一次性 key 访问）。
+      // 控制台窗口页面（无访问凭据，具体控制面板由同源 iframe 携带各自的 key 加载）。
+      if (req.method === "GET" && pathname === "/panel-hub") {
+        const html = readFileSync(join(root, "ui", "panelhub.html"), "utf8");
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy":
+            "default-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'; frame-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        });
+        return res.end(html);
+      }
+      // 控制面板页面与数据/操作/实时日志接口（凭任务+脚本绑定的一次性 key 访问）。
       const panelId = /^\/panel\/([a-f0-9-]{36})\/(p[0-9]{1,6})$/.exec(pathname);
       if (req.method === "GET" && panelId) {
         if (!validPanelKey(query.get("key") || "", panelId[1], panelId[2]))
@@ -1227,7 +1237,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Content-Security-Policy":
-            "default-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+            "default-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'",
         });
         return res.end(html);
       }
@@ -1354,7 +1364,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
       }
       if (
         req.method === "GET" &&
-        ["/", "/style.css", "/ui.js", "/records.js", "/logo.svg", "/testpage.js", "/testpage.css", "/panelpage.js", "/panelpage.css"].includes(pathname)
+        ["/", "/style.css", "/ui.js", "/records.js", "/logo.svg", "/testpage.js", "/testpage.css", "/panelpage.js", "/panelpage.css", "/panelhub.js", "/panelhub.css"].includes(pathname)
       ) {
         const path = pathname === "/" ? "index.html" : pathname.slice(1);
         const type = { html: "text/html", css: "text/css", js: "text/javascript", svg: "image/svg+xml" }[

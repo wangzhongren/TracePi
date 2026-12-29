@@ -1,21 +1,30 @@
-// TracePi 桌面窗口：Electron 主进程，加载主工作台或独立控制面板（仅限本机 127.0.0.1）。
-import { app, BrowserWindow, Menu, shell } from "electron";
+// TracePi 桌面窗口：Electron 主进程，加载主工作台或控制台窗口（仅限本机 127.0.0.1）。
+// 控制台窗口只保留一个实例，多个控制面板以标签页形式在同一个窗口中打开。
+import { app, BrowserWindow, Menu, shell, ipcMain } from "electron";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-function parseTarget() {
-  const raw = process.argv.slice(1).find((arg) => /^https?:\/\//i.test(arg)) || "";
+const PRELOAD = fileURLToPath(new URL("./preload.cjs", import.meta.url));
+
+function parseTarget(args = process.argv) {
+  const raw = args.find((arg) => /^https?:\/\//i.test(arg)) || "";
   try {
     const url = new URL(raw);
     if (url.protocol !== "http:" || url.hostname !== "127.0.0.1") return null;
     if (url.pathname === "/") return { kind: "main", url, origin: url.origin };
-    if (/^\/panel\/[a-f0-9-]{36}\/p[0-9]{1,6}$/.test(url.pathname) && url.searchParams.get("key"))
-      return { kind: "panel", url, origin: url.origin };
+    if (url.pathname === "/panel-hub") return { kind: "console", url, origin: url.origin };
+    if (/^\/panel\/[a-f0-9-]{36}\/p[0-9]{1,6}$/.test(url.pathname) && url.searchParams.get("key")) {
+      const hub = new URL("/panel-hub", url.origin);
+      hub.searchParams.set("open", url.pathname + url.search);
+      return { kind: "console", url: hub, origin: url.origin };
+    }
   } catch {}
   return null;
 }
 
 const target = parseTarget();
 const mainMode = target?.kind === "main";
+const consoleMode = target?.kind === "console";
 const WEB_PREFERENCES = {
   contextIsolation: true,
   nodeIntegration: false,
@@ -24,7 +33,7 @@ const WEB_PREFERENCES = {
   spellcheck: false,
 };
 
-// 主工作台允许的本机页面：根地址（含提权后跳转到新端口）与独立测试页；控制面板只允许同源。
+// 主工作台允许的本机页面：根地址（含提权后跳转到新端口）与独立测试页；控制台窗口只允许同源。
 function allowedInApp(raw) {
   try {
     const url = new URL(raw);
@@ -79,9 +88,51 @@ app.setAppUserModelId(mainMode ? "TracePi" : "TracePi.Panel");
 try {
   app.setPath("userData", join(app.getPath("appData"), "TracePi", mainMode ? "main-window" : "panel-window"));
 } catch {}
-app.on("web-contents-created", (event, contents) => {
-  if (contents.getType() === "window") guardContents(contents);
-});
+
+// 控制台窗口使用单实例锁：再次点击控制面板时由已打开的窗口接收新标签页地址。
+const gotLock = !consoleMode || app.requestSingleInstanceLock();
+let mainWindow = null;
+let pageLoaded = false;
+const pendingOpen = [];
+
+function flushPendingOpen() {
+  if (!mainWindow || mainWindow.isDestroyed() || !pageLoaded) return;
+  for (const url of pendingOpen.splice(0)) mainWindow.webContents.send("tracepi-panel:open", url);
+}
+
+if (!gotLock) {
+  app.quit();
+} else {
+  if (consoleMode) {
+    app.on("second-instance", (_event, commandLine) => {
+      const next = parseTarget(commandLine);
+      if (!next || next.kind !== "console") return;
+      pendingOpen.push(next.url.href);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+        flushPendingOpen();
+      }
+    });
+    ipcMain.on("tracepi-panel:close-window", (event) => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      if (win && !win.isDestroyed()) win.close();
+    });
+  }
+  app.on("web-contents-created", (event, contents) => {
+    if (contents.getType() === "window") guardContents(contents);
+  });
+  app.on("window-all-closed", () => app.quit());
+  app.whenReady().then(() => {
+    if (!target) {
+      app.quit();
+      return;
+    }
+    Menu.setApplicationMenu(null);
+    createWindow();
+  });
+}
 
 function createWindow() {
   const win = new BrowserWindow({
@@ -93,19 +144,20 @@ function createWindow() {
     backgroundColor: "#f3f6fb",
     title: mainMode ? "TracePi" : "TracePi 控制面板",
     autoHideMenuBar: true,
-    webPreferences: WEB_PREFERENCES,
+    webPreferences: consoleMode ? { ...WEB_PREFERENCES, preload: PRELOAD } : WEB_PREFERENCES,
   });
+  mainWindow = win;
   win.setMenuBarVisibility(false);
   win.once("ready-to-show", () => win.show());
+  if (consoleMode) {
+    pageLoaded = false;
+    win.webContents.on("did-finish-load", () => {
+      pageLoaded = true;
+      flushPendingOpen();
+    });
+  }
+  win.on("closed", () => {
+    if (mainWindow === win) mainWindow = null;
+  });
   void win.loadURL(target.url.href);
 }
-
-app.whenReady().then(() => {
-  if (!target) {
-    app.quit();
-    return;
-  }
-  Menu.setApplicationMenu(null);
-  createWindow();
-});
-app.on("window-all-closed", () => app.quit());

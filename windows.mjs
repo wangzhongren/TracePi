@@ -1,4 +1,4 @@
-// 桌面窗口启动器：主工作台与控制面板优先用 Electron 窗口，其次 Edge 应用窗口（无地址栏/标签页）；主工作台最后回退到默认浏览器。
+// 桌面窗口启动器：主工作台与控制台窗口优先用 Electron，其次 Edge 应用窗口（无地址栏/标签页）；主工作台最后回退到默认浏览器。
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -61,16 +61,25 @@ export function openEdgeAppWindow(url, { width = 1320, height = 880 } = {}) {
   }
 }
 
+// 把单个控制面板地址转换成控制台窗口地址：控制台窗口读取 open 参数，在标签页中加载该面板。
+export function panelHubUrl(url) {
+  const panel = new URL(url);
+  if (panel.pathname === "/panel-hub") return panel;
+  const hub = new URL("/panel-hub", panel.origin);
+  hub.searchParams.set("open", panel.pathname + panel.search);
+  return hub;
+}
+
 export function openPanelWindow(url, { env = process.env } = {}) {
-  return openElectron(url, env);
+  return openElectron(panelHubUrl(url).href, env);
 }
 
 export function openPanel(url) {
-  const electron = openElectron(url);
+  const electron = openPanelWindow(url);
   if (electron.opened) return electron;
   const edge = openEdgeAppWindow(url);
   if (edge.opened) return edge;
-  return { opened: false, reason: electron.reason || edge.reason || "无法打开独立窗口" };
+  return { opened: false, reason: electron.reason || edge.reason || "无法打开控制台窗口" };
 }
 
 export function openMainWindow(url, { env = process.env } = {}) {

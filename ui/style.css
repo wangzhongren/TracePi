@@ -2394,7 +2394,7 @@ button.attach:hover {
   }
 }
 
-/* 控制面板脚本列表（点击打开独立控制面板页面） */
+/* 控制面板脚本列表（点击在控制台窗口的标签页中打开） */
 .panel-list {
   display: grid;
   gap: 8px;

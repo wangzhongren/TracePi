@@ -7,6 +7,7 @@ import { root, demo, Workflow, evidence, injectionBrief, injectionEventPage, AGE
 import { promptFor, localReply } from "../conversation.mjs";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/compat";
 import { ModelSettings } from "../models.mjs";
+import { panelHubUrl } from "../windows.mjs";
 
 mkdirSync(join(root, ".local"), { recursive: true });
 const temp = mkdtempSync(join(root, ".local", "inject-"));
@@ -789,6 +790,21 @@ test("standalone control panel page: script info, operation, result and live log
   assert.match(panelWindow.url, new RegExp("^" + origin + "/panel/" + id + "/" + injected.id + "\\?key="));
   assert.equal(launched.at(-1), panelWindow.url);
   assert.equal((await fetch(panelWindow.url)).status, 200);
+  // 控制台窗口把多个控制面板合并为标签页：单个面板地址会被包装成 /panel-hub?open=...，后续面板由单实例窗口新增标签页
+  const hubUrl = panelHubUrl(panelWindow.url);
+  assert.equal(hubUrl.origin, origin);
+  assert.equal(hubUrl.pathname, "/panel-hub");
+  const openedPanel = new URL(hubUrl.searchParams.get("open"), origin);
+  assert.equal(openedPanel.pathname, "/panel/" + id + "/" + injected.id);
+  assert.equal(new URLSearchParams(openedPanel.search).get("key"), panelWindow.key);
+  const hubResponse = await fetch(origin + "/panel-hub");
+  assert.equal(hubResponse.status, 200);
+  assert.match(hubResponse.headers.get("content-security-policy") || "", /frame-src 'self'/);
+  assert.match(await hubResponse.text(), /panelhub\.js/);
+  assert.equal((await fetch(origin + "/panelhub.js")).status, 200);
+  assert.equal((await fetch(origin + "/panelhub.css")).status, 200);
+  const panelPageResponse = await fetch(panelWindow.url);
+  assert.match(panelPageResponse.headers.get("content-security-policy") || "", /frame-ancestors 'self'/);
   // Electron 不可用时返回 opened:false 和有效地址，由主界面回退到浏览器窗口
   canOpenWindow = false;
   const fallback = await send("panel-window", { id, script: injected.id });

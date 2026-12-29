@@ -650,14 +650,14 @@ function panelLogs(scriptId, events) {
     )
     .join("");
 }
-// 「Frida 注入」视图的控制面板列表：只列出已注册控制面板脚本；显示脚本信息与源码，点击在 Electron 独立窗口中打开控制面板。
+// 「Frida 注入」视图的控制面板列表：只列出已注册控制面板脚本；显示脚本信息与源码，点击在控制台窗口的标签页中打开控制面板。
 function panels() {
   const scripts = (c?.injections?.scripts ?? [])
     .filter((s) => s.panel)
     .sort((a, b) => String(b.panel.registeredAt || "").localeCompare(String(a.panel.registeredAt || "")));
   if (!scripts.length) return "";
-  return `<section class="card panel-card" id="panels-card"><div class="card-head">${icon("spark")}<h2>控制面板</h2><span class="count">${scripts.length}</span><span class="spacer"></span><small class="record-mode">点击打开独立窗口</small></div>
-  <div class="text"><p>控制面板脚本支持双向通信：在独立窗口中左侧菜单选择操作，中间查看描述、填写输入并执行、查看返回结果，右侧查看收到的消息内容与滚动日志。只有已注册且带触发按钮的控制面板脚本才能转为 MinHook DLL。</p></div>
+  return `<section class="card panel-card" id="panels-card"><div class="card-head">${icon("spark")}<h2>控制面板</h2><span class="count">${scripts.length}</span><span class="spacer"></span><small class="record-mode">点击在控制台窗口中以标签页打开</small></div>
+  <div class="text"><p>控制面板脚本支持双向通信：控制台窗口把多个控制面板合并为标签页，在标签页中左侧菜单选择操作，中间查看描述、填写输入并执行、查看返回结果，右侧查看收到的消息内容与滚动日志。只有已注册且带触发按钮的控制面板脚本才能转为 MinHook DLL。</p></div>
   <div class="panel-list">${scripts
     .map((s) => {
       const p = s.panel;
@@ -665,11 +665,11 @@ function panels() {
       const bidir = isPackableScript(s);
       const status = s.error ? "失败" : running ? "运行中" : s.removedAt ? "已停止" : "未运行";
       return `<div class="panel-item ${running ? "running" : ""}" id="panel-${esc(s.id)}">
-      <button class="panel-open-btn" type="button" data-act="open-panel-page" data-script="${esc(s.id)}" title="在独立窗口中打开控制面板">
+      <button class="panel-open-btn" type="button" data-act="open-panel-page" data-script="${esc(s.id)}" title="在控制台窗口中打开控制面板标签页">
         <span class="panel-open-main">
           <span class="panel-open-title">${icon("spark")}<strong>${esc(p.title)}</strong></span>
           <span class="panel-open-badges"><span class="badge ${running ? "panel-live" : ""}">${esc(status)}</span><span class="badge ${bidir ? "panel-live" : ""}">${bidir ? "双向通信 · " + p.buttons.length + " 个操作" : "仅日志"}</span></span>
-          <span class="panel-open-meta"><code>${esc(s.id)}</code> · 注入 #${s.sample} · 回传 ${s.events} 条 · 点击打开独立窗口</span>
+          <span class="panel-open-meta"><code>${esc(s.id)}</code> · 注入 #${s.sample} · 回传 ${s.events} 条 · 点击在控制台标签页中打开</span>
         </span>
         <span class="panel-open-arrow">${icon("right")}</span>
       </button>
@@ -729,7 +729,7 @@ function scriptsCard() {
             .map((e) => `<tr><td>${esc(e.script)}</td><td>#${e.sample}</td><td><code>${esc(e.data)}</code></td></tr>`)
             .join("")}</tbody></table></div>`
         : panelIds.size
-          ? '<div class="text"><p class="muted">控制面板脚本的日志请在独立控制面板窗口中查看（点击上方控制面板条目打开）。</p></div>'
+          ? '<div class="text"><p class="muted">控制面板脚本的日志请在控制台窗口的标签页中查看（点击上方控制面板条目打开）。</p></div>'
           : scripts.length
             ? '<div class="text"><p>尚未收到脚本回传的数据。</p></div>'
             : ""
@@ -1138,7 +1138,7 @@ function intro() {
     : `样本为 <strong>${esc(s.arch)} ${esc(s.format)}</strong> ${s.kind === "dll" ? "DLL" : "程序"}，包含 <strong>${s.sections.length}</strong> 个区段${s.exports?.length ? `，导出 <strong>${s.exportTotal ?? s.exports.length}</strong> 个符号` : ""}，从 <strong>${s.importTotal}</strong> 个库导入了 <strong>${s.importCount}</strong> 个符号。`;
   const hint = pendingReport()
     ? live()
-      ? "在聊天里描述操作和结果；Frida 运行中注入已自动开启，可让 AI 编写 Frida 注入脚本并注册控制面板。右侧「控制面板」列出已注册脚本，点击后在独立窗口操作：左侧菜单选择操作，中间是描述、输入与返回结果，右侧是收到的消息与滚动日志。"
+      ? "在聊天里描述操作和结果；Frida 运行中注入已自动开启，可让 AI 编写 Frida 注入脚本并注册控制面板。右侧「控制面板」列出已注册脚本，点击后在控制台窗口的标签页中操作：左侧菜单选择操作，中间是描述、输入与返回结果，右侧是收到的消息与滚动日志。"
       : "在聊天里描述操作和结果，功能文档与调用表会随对话更新。"
     : c.phase === "failed"
       ? "尚未生成报告，请检查错误信息。"
@@ -2008,7 +2008,7 @@ document.addEventListener("click", async (e) => {
       return;
     }
     if (res.opened) {
-      toast(res.mode === "electron" ? "已在独立窗口中打开控制面板。" : "已打开控制面板窗口。");
+      toast(res.mode === "electron" ? "已在控制台窗口中打开控制面板标签页。" : "已打开控制面板窗口。");
       return;
     }
     const win = window.open("about:blank", "_blank");
