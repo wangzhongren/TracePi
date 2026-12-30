@@ -40,7 +40,7 @@ import { testReadiness, testPagePayload, assessmentPrompt } from "./testing.ts";
 import { attachTestStream } from "./stream.ts";
 import { openPanel as launchPanelWindow, openMainWindow as launchMainWindow } from "./windows.mjs";
 
-export async function createPi(flow, settings = new ModelSettings(join(root, ".local"))) {
+export async function createPi(flow, settings = new ModelSettings(join(root, ".local")), runtime = {}) {
   let selected, suggestion;
   const sessionDir = join(dirname(settings.path), "pi-sessions");
   // 自定义接口为了不设固定输出上限声明了 1,000,000 上下文；为让 Pi 自动压缩真正触发，
@@ -121,6 +121,7 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
           (action) => {
             suggestion = action;
           },
+          runtime,
         );
         pi.on("context", ({ messages }) => {
           // The SDK adds a local filesystem path when expanding a skill.
@@ -159,7 +160,7 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
       },
     ],
     systemPrompt:
-      "你是 TracePi 的 Windows 程序分析助手。工作台有两个助手页签：分析助手（由用户消息中的 /skill:reverse 指令开始）负责静态研究、Frida 调试验证、功能观察和报告；注入助手（由 /skill:inject 指令开始）负责编写 Frida 注入脚本与控制面板、维护 MinHook 打包会话（把选中的 Frida 脚本转换为 native 运行时钩子并用 packager 编译为带 WebSocket 服务的 TracePiHooks.dll）。按当前消息对应的技能约束工作，不要混淆两个助手的职责。你拥有完整的 shell 能力（bash、powershell）和文件读写工具（read、grep、find、ls、write、edit），可以执行任意命令、编写并运行脚本（项目 .venv 已安装 pefile、capstone、frida，可通过 .venv/Scripts/python.exe -I 调用）。静态研究可以直接运行项目根目录的 .venv/Scripts/python.exe -I worker.py <peinfo|strings|functions|disasm|xrefs> \"<样本路径>\" '<JSON参数>'（PowerShell 中用 .\\.venv\\Scripts\\python.exe；PE/编译信息、字符串搜索、函数列表、反汇编、交叉引用，JSON 可传 file 研究同目录伴随 DLL），也可以自行编写 Python 或 shell 脚本做更深入的分析。也可以调用 reverse_evidence 获取当前任务的静态分析、运行快照、功能观察和测试记录（含 caseId），并在 Frida 运行期间通过 frida_inject 注入脚本调试和验证运行时数据。需要确认目标程序的界面、对话框或操作后的界面变化时，可以通过 shell 运行 `.venv/Scripts/python.exe -I worker.py shot '{\"pid\":<目标进程 PID>,\"case\":\"<任务 ID>\"}'` 截取该进程的可见顶层窗口（PNG 保存到 cases/<任务 ID>/screenshots/，支持 list/title/hwnd/all/restore/out 参数），再用 read 读取返回的 screenshots[].file 查看图片；只有支持图片输入的模型才能看到截图内容，若 read 提示不支持图片就不要声称看到了截图。截图只是运行时 UI 观察，不能证明内部函数被调用，且最小化、管理员/受保护进程、UAC 安全桌面或独占/硬件加速画面可能失败或全黑。分析程序时先用静态研究（导入导出、字符串、函数与汇编、伴随 DLL、交叉引用）形成具体假设，再用 Frida 调试验证；不要把 Frida 当作跳过静态分析的手段。只依据实际观测到的证据回答，推断需标注，证据不足时明确说明。用户可能在对话中附带截图或图片，模型支持图片输入时结合图片内容回答。使用中文纯文本，简明解释结论及其限制。",
+      "你是 TracePi 的 Windows 程序分析助手。工作台有两个助手页签：分析助手（由用户消息中的 /skill:reverse 指令开始）负责静态研究、Frida 调试验证、功能观察和报告；注入助手（由 /skill:inject 指令开始）负责编写 Frida 注入脚本与控制面板、维护 MinHook 打包会话（把选中的 Frida 脚本转换为 native 运行时钩子并用 packager 编译为带 WebSocket 服务的 TracePiHooks.dll）。注入助手可直接使用 package_injector 工具重新编译打包（build）、启动/停止注入器（start/stop），或一次完成重新编译并重载（reload：停止旧注入器、结束旧目标进程、重新编译并启动新目标进程），用户要求打包重载、修复打包 DLL 或测试新 DLL 时直接调用该工具，不需要让用户手动点击按钮。按当前消息对应的技能约束工作，不要混淆两个助手的职责。你拥有完整的 shell 能力（bash、powershell）和文件读写工具（read、grep、find、ls、write、edit），可以执行任意命令、编写并运行脚本（项目 .venv 已安装 pefile、capstone、frida，可通过 .venv/Scripts/python.exe -I 调用）。静态研究可以直接运行项目根目录的 .venv/Scripts/python.exe -I worker.py <peinfo|strings|functions|disasm|xrefs> \"<样本路径>\" '<JSON参数>'（PowerShell 中用 .\\.venv\\Scripts\\python.exe；PE/编译信息、字符串搜索、函数列表、反汇编、交叉引用，JSON 可传 file 研究同目录伴随 DLL），也可以自行编写 Python 或 shell 脚本做更深入的分析。也可以调用 reverse_evidence 获取当前任务的静态分析、运行快照、功能观察和测试记录（含 caseId）；用户明确要求启动或停止 Frida 观测时，调用 frida_observe（action=start/stop，confirm=true；需要管理员权限时会安排 UAC 提权重启并自动继续启动观测），并在 Frida 运行期间通过 frida_inject 注入脚本调试和验证运行时数据。需要确认目标程序的界面、对话框或操作后的界面变化时，可以通过 shell 运行 `.venv/Scripts/python.exe -I worker.py shot '{\"pid\":<目标进程 PID>,\"case\":\"<任务 ID>\"}'` 截取该进程的可见顶层窗口（PNG 保存到 cases/<任务 ID>/screenshots/，支持 list/title/hwnd/all/restore/out 参数），再用 read 读取返回的 screenshots[].file 查看图片；只有支持图片输入的模型才能看到截图内容，若 read 提示不支持图片就不要声称看到了截图。截图只是运行时 UI 观察，不能证明内部函数被调用，且最小化、管理员/受保护进程、UAC 安全桌面或独占/硬件加速画面可能失败或全黑。分析程序时先用静态研究（导入导出、字符串、函数与汇编、伴随 DLL、交叉引用）形成具体假设，再用 Frida 调试验证；不要把 Frida 当作跳过静态分析的手段。只依据实际观测到的证据回答，推断需标注，证据不足时明确说明。用户可能在对话中附带截图或图片，模型支持图片输入时结合图片内容回答。使用中文纯文本，简明解释结论及其限制。",
   });
   await loader.reload();
   const skillNames = new Set(loader.getSkills().skills.map((s) => s.name));
@@ -448,7 +449,13 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
     }
   })();
   const settings = new ModelSettings(settingsDir ?? (dir ? join(dir, ".settings") : join(root, ".local")));
-  const pi = await createPi(flow, settings);
+  let pendingElevation = null;
+  const pi = await createPi(flow, settings, {
+    isElevated: () => elevated,
+    requestElevation: (request) => {
+      pendingElevation = { id: request?.id || flow.current?.id || "" };
+    },
+  });
   let selectedId = flow.history().find((h) => !h.example && (h.phase === "ended" || h.turns > 0))?.id;
   const validModel = (model) =>
     pi.models.includes(model) ||
@@ -535,6 +542,52 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
           }
         : null,
       events: (c.injections?.events ?? []).filter((e) => e.script === scriptId),
+    };
+  };
+
+  // 注入器控制面板页面的数据：脚本/面板元数据与当前注入会话状态；动作执行与事件由页面直连 DLL WebSocket。
+  const injectorPanelPayload = (c, scriptId) => {
+    const script = (c.injections?.scripts ?? []).find((x) => x.id === scriptId);
+    const pkg = c.packaging;
+    const inj = c.injector;
+    return {
+      id: c.id,
+      caseName: c.sample?.name ?? "",
+      inputMax: MAX_PANEL_INPUT_CHARS,
+      script: script
+        ? {
+            id: script.id,
+            purpose: script.purpose,
+            source: script.source,
+            sample: script.sample,
+            injectedAt: script.injectedAt,
+            removedAt: script.removedAt,
+            error: script.error,
+            panel: script.panel ?? null,
+          }
+        : null,
+      packaging: pkg
+        ? {
+            status: pkg.status ?? null,
+            arch: pkg.arch ?? null,
+            port: pkg.port ?? null,
+            dllFile: pkg.dllFile ?? null,
+            scripts: Array.isArray(pkg.scripts) ? pkg.scripts : [],
+            packed: Array.isArray(pkg.scripts) ? pkg.scripts.includes(scriptId) : false,
+          }
+        : null,
+      injector: inj
+        ? {
+            status: inj.status ?? null,
+            pid: inj.pid ?? null,
+            arch: inj.arch ?? null,
+            port: inj.port ?? null,
+            base: inj.base ?? null,
+            dllFile: inj.dllFile ?? null,
+            error: inj.error ?? null,
+            updatedAt: inj.updatedAt ?? "",
+          }
+        : null,
     };
   };
 
@@ -823,6 +876,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
   }
 
   async function askAction(a, emit) {
+    pendingElevation = null;
     const c = await flow.refresh(a.id);
     if (typeof a.question !== "string" && a.question !== undefined) throw Error("问题长度应为 1–4000 个字符。");
     const questionText = typeof a.question === "string" ? a.question : "";
@@ -930,6 +984,8 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
     const latest = flow.read(a.id);
     const record = flow.saveChat({ ...latest, ...patch }, [...(latest.chat ?? []), item]);
     const watch = watchSummary(record);
+    const elevation = pendingElevation;
+    pendingElevation = null;
     if (assistant !== "inject" && !reply.paused) void maybeAutoReview();
     return {
       ...patch,
@@ -948,6 +1004,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
       calls: record.calls,
       injections: record.injections ?? null,
       packaging: record.packaging ?? null,
+      ...(elevation ? { elevate: elevation } : {}),
     };
   }
 
@@ -972,6 +1029,29 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
       const key = issuePanelKey(c.id, sid);
       const url = origin + "/panel/" + c.id + "/" + sid + "?key=" + key;
       if (a.op === "panel-page") return { url, key };
+      let launched;
+      try {
+        launched = openPanelWindow(url);
+      } catch (err) {
+        launched = { opened: false, reason: err?.message || "无法打开独立窗口" };
+      }
+      return {
+        url,
+        key,
+        opened: launched?.opened === true,
+        mode: launched?.opened === true ? launched.mode || "electron" : "browser",
+        ...(launched?.reason ? { reason: String(launched.reason) } : {}),
+      };
+    }
+    // 注入器控制面板页面：用打包脚本的 panel 元数据在独立页面（控制台窗口标签页）中直连 DLL WebSocket，不占用工作台忙碌锁。
+    if (a.op === "injector-panel-page" || a.op === "injector-panel-window") {
+      const c = flow.read(a.id);
+      const sid = typeof a.script === "string" ? a.script.trim() : "";
+      const script = (c.injections?.scripts ?? []).find((s) => s.id === sid);
+      if (!script?.panel) throw Error("控制面板脚本不存在或尚未注册控制面板。");
+      const key = issuePanelKey(c.id, sid);
+      const url = origin + "/injector-panel/" + c.id + "/" + sid + "?key=" + key;
+      if (a.op === "injector-panel-page") return { url, key };
       let launched;
       try {
         launched = openPanelWindow(url);
@@ -1295,6 +1375,31 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
         });
         return res.end(html);
       }
+      // 注入器控制面板页面与数据接口（凭任务+脚本绑定的 key；页面直连本机 DLL WebSocket 执行动作与接收事件）。
+      const injectorPanelId = /^\/injector-panel\/([a-f0-9-]{36})\/(p[0-9]{1,6})$/.exec(pathname);
+      if (req.method === "GET" && injectorPanelId) {
+        if (!validPanelKey(query.get("key") || "", injectorPanelId[1], injectorPanelId[2]))
+          return fail(403, "控制面板访问凭据无效或已过期，请从工作台重新打开。");
+        const html = readFileSync(join(root, "ui", "injpanel.html"), "utf8");
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy":
+            "default-src 'self'; connect-src 'self' ws://127.0.0.1:*; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'",
+        });
+        return res.end(html);
+      }
+      const injectorPanelData = /^\/injector-panel-data\/([a-f0-9-]{36})\/(p[0-9]{1,6})$/.exec(pathname);
+      if (req.method === "GET" && injectorPanelData) {
+        if (!validPanelKey(query.get("key") || "", injectorPanelData[1], injectorPanelData[2]))
+          return fail(403, "控制面板访问凭据无效或已过期。");
+        const site = req.headers["sec-fetch-site"];
+        if (site && !["same-origin", "none"].includes(String(site))) return fail(403, "请从本地注入器控制面板读取");
+        const c = flow.current?.id === injectorPanelData[1] ? flow.current : flow.read(injectorPanelData[1]);
+        const payload = injectorPanelPayload(c, injectorPanelData[2]);
+        if (!payload.script?.panel) return fail(404, "控制面板不存在或脚本已被移除。");
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        return res.end(JSON.stringify(payload));
+      }
       // 控制面板页面与数据/操作/实时日志接口（凭任务+脚本绑定的一次性 key 访问）。
       const panelId = /^\/panel\/([a-f0-9-]{36})\/(p[0-9]{1,6})$/.exec(pathname);
       if (req.method === "GET" && panelId) {
@@ -1431,7 +1536,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
       }
       if (
         req.method === "GET" &&
-        ["/", "/style.css", "/ui.js", "/records.js", "/logo.svg", "/testpage.js", "/testpage.css", "/panelpage.js", "/panelpage.css", "/panelhub.js", "/panelhub.css"].includes(pathname)
+        ["/", "/style.css", "/ui.js", "/records.js", "/logo.svg", "/testpage.js", "/testpage.css", "/panelpage.js", "/panelpage.css", "/injpanel.js", "/panelhub.js", "/panelhub.css"].includes(pathname)
       ) {
         const path = pathname === "/" ? "index.html" : pathname.slice(1);
         const type = { html: "text/html", css: "text/css", js: "text/javascript", svg: "image/svg+xml" }[

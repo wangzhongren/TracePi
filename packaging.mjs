@@ -100,6 +100,7 @@ export function buildPackagingPrompt({
 - 目标函数用 "模块!导出名"、"模块!#序号" 或 "模块!0xRVA" 表示；不要编造不存在的模块或符号，无法确定的目标在注释中说明。
 - 默认 WebSocket 端口由构建参数设为 ${port}，不要在源码中改端口或运行时文件。
 - 代码面向 ${arch} Windows，使用标准 C++17/STL/Win32 API；可在 detour 中安全检查指针与字符串长度，注意多线程与重入。
+- 对可能包含中文的字符串按长度限制截断时，必须使用 tp::Utf8Truncate(text, maxBytes)（按 UTF-8 字符边界截断），不要直接 substr(0, N) / resize(N) / 按字节截断；所有事件与动作结果中出现的字符串都必须是合法 UTF-8，否则浏览器/Electron 会拒绝整条 WebSocket 文本帧。
 - 转换不完全等价的地方要在代码注释中写明限制；不要添加与钩子目标无关的网络/文件/注册表操作。
 
 ## 运行时与接口规范

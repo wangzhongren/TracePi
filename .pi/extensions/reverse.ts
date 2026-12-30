@@ -1,10 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync, renameSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { resolve, join, dirname } from "node:path";
+import { resolve, join, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   activeWatch,
@@ -111,7 +111,7 @@ export function spawnFailure(message: string, sample?: { elevation?: string | nu
   return (
     "该程序要求管理员权限" +
     (need ? `（${level}）` : "") +
-    "，TracePi 未以管理员身份运行时 Frida 无法启动它（Win32 错误 740 / 0x2e4）。请关闭 TracePi 后，右键「启动工作台.cmd」选择「以管理员身份运行」，或在管理员终端执行 node start.mjs，再重新打开 Frida 开关。"
+    "，TracePi 未以管理员身份运行时 Frida 无法启动它（Win32 错误 740 / 0x2e4）。可让分析助手调用 frida_observe 发起管理员权限请求（Windows 会弹出 UAC 确认），或在界面点击「以管理员身份重新启动」；也可以关闭 TracePi 后，右键「启动工作台.cmd」选择「以管理员身份运行」，或在管理员终端执行 node start.mjs。"
   );
 }
 
@@ -1102,7 +1102,7 @@ export class Workflow {
       record.injector = {
         ...record.injector,
         status: "stopped",
-        error: "服务重启或任务重新读取时注入器会话已结束，需要重新使用「注入器注入」。",
+        error: "服务重启或任务重新读取时注入器会话已结束，需要重新使用「测试」视图的「启动并注入」。",
         updatedAt: new Date().toISOString(),
       };
     }
@@ -2191,6 +2191,83 @@ export class Workflow {
     return { record, injector: record.injector };
   }
 
+  // 判断 PID 是否仍是任务样本进程（停止注入默认保留目标进程，PID 可能已退出或被复用）。
+  private probeSampleProcess(pid: number, samplePath: string): { alive: boolean; matches: boolean; image: string } {
+    const expected = basename(samplePath).toLowerCase();
+    const r = spawnSync("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], {
+      windowsHide: true,
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    if (r.status !== 0) return { alive: false, matches: false, image: "" };
+    const line =
+      (r.stdout || "")
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .find((s) => /^"/.test(s)) || "";
+    if (!line) return { alive: false, matches: false, image: "" };
+    const image = (line.split(",")[0] || "").replace(/^"|"$/g, "");
+    if (!/\.exe$/i.test(image)) return { alive: false, matches: false, image: "" };
+    return { alive: true, matches: image.toLowerCase() === expected, image };
+  }
+
+  injectorTargetState(id: string): { pid?: number; alive: boolean; matchesSample: boolean; image?: string } {
+    const c = this.read(id);
+    const pid = c.injector?.pid;
+    if (!pid) return { alive: false, matchesSample: false };
+    const info = this.probeSampleProcess(pid, c.sample.path);
+    return { pid, alive: info.alive, matchesSample: info.matches, ...(info.image ? { image: info.image } : {}) };
+  }
+
+  // 结束由旧注入器启动、停止注入后仍存活的目标进程（仅当映像名与任务样本一致，避免 PID 复用时误杀）。
+  async terminateInjectedTarget(id: string): Promise<{ killed: boolean; pid?: number; reason?: string }> {
+    const c = this.read(id);
+    const pid = c.injector?.pid;
+    if (!pid) return { killed: false, reason: "没有记录到注入器启动的目标进程 PID。" };
+    const info = this.probeSampleProcess(pid, c.sample.path);
+    if (!info.alive) return { killed: false, pid, reason: "旧目标进程已退出。" };
+    if (!info.matches)
+      return {
+        killed: false,
+        pid,
+        reason: `PID ${pid} 当前是 ${info.image || "其他进程"}，不是任务样本 ${basename(c.sample.path)}，未结束该进程。`,
+      };
+    spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, encoding: "utf8", timeout: 15000 });
+    const deadline = Date.now() + 3000;
+    while (this.probeSampleProcess(pid, c.sample.path).alive && Date.now() < deadline)
+      await new Promise((ok) => setTimeout(ok, 100));
+    if (this.probeSampleProcess(pid, c.sample.path).alive) throw Error(`无法结束旧目标进程 ${pid}。`);
+    return { killed: true, pid };
+  }
+
+  // 打包重载：停止旧注入器 → 结束旧目标进程 → 用当前 hooks.gen.cpp 重新编译 → 启动新目标进程并注入新 DLL。
+  async reloadInjector(
+    id: string,
+  ): Promise<{
+    record: Case;
+    packaging: PackageSession;
+    injector: InjectorSession;
+    closedTarget?: { killed: boolean; pid?: number; reason?: string };
+  }> {
+    const before = this.read(id);
+    if (!before.packaging) throw Error("当前任务还没有打包会话，请先在「打包会话」视图开启打包会话。");
+    if (before.sample.kind === "dll") throw Error("DLL 样本不能直接运行；请在加载它的 EXE 任务中使用注入器。");
+    const sourceFile = join(this.dir, id, before.packaging.dir, "hooks.gen.cpp");
+    if (!existsSync(sourceFile)) throw Error("找不到 hooks.gen.cpp，请先生成或编写打包源码。");
+    await this.stopInjector(id);
+    const closedTarget = before.injector?.pid ? await this.terminateInjectedTarget(id) : undefined;
+    const built = await this.rebuildPackage(id);
+    if (built.packaging.status !== "ready")
+      throw Error("重新编译失败：" + String(built.packaging.error || "未知编译错误").slice(0, 1200));
+    const started = await this.startInjector(id);
+    return {
+      record: started.record,
+      packaging: started.record.packaging!,
+      injector: started.injector,
+      ...(closedTarget ? { closedTarget } : {}),
+    };
+  }
+
   applyWatchRule(
     id: string,
     input: {
@@ -2641,6 +2718,7 @@ export class Workflow {
       }
       this.current = next;
       this.save(next);
+      this.notify(next);
       return next;
     } finally {
       this.busy = false;
@@ -2948,6 +3026,7 @@ export class Workflow {
       ];
       this.save(next, true);
       this.current = next;
+      this.notify(next);
       return next;
     } finally {
       this.busy = false;
@@ -3178,11 +3257,13 @@ export function evidence(c: Case) {
   };
 }
 
-// 对模型开放的全部工具：任务证据与 Frida 注入，以及文件读写（read/write/edit/grep/find/ls）
-// 和命令执行（bash/powershell，可用来运行脚本、静态研究或删除文件）。
+// 对模型开放的全部工具：任务证据、Frida 观测启停、Frida 注入、MinHook 打包与注入器控制，以及文件读写
+//（read/write/edit/grep/find/ls）和命令执行（bash/powershell，可用来运行脚本、静态研究或删除文件）。
 export const AGENT_TOOLS = [
   "reverse_evidence",
+  "frida_observe",
   "frida_inject",
+  "package_injector",
   "read",
   "write",
   "edit",
@@ -3198,6 +3279,10 @@ export function register(
   flow: Workflow,
   selection = () => flow.current,
   suggest?: (action: string) => void,
+  runtime: {
+    isElevated?: () => boolean | undefined;
+    requestElevation?: (request: { id: string }) => void;
+  } = {},
 ) {
   pi.on("session_start", async (_evt, ctx) => {
     pi.setActiveTools([...AGENT_TOOLS]);
@@ -3205,7 +3290,7 @@ export function register(
   });
   pi.on("tool_call", async (e) => {
     if (!AGENT_TOOLS.includes(e.toolName))
-      return { block: true, reason: "仅开放任务证据、Frida 注入、文件读写与命令执行工具。" };
+      return { block: true, reason: "仅开放任务证据、Frida 观测与注入、打包与注入器、文件读写与命令执行工具。" };
   });
   const toolText = (value: unknown) => ({
     content: [{ type: "text" as const, text: JSON.stringify(value) }],
@@ -3215,7 +3300,7 @@ export function register(
     name: "reverse_evidence",
     label: "当前分析证据",
     description:
-      "获取当前任务最新证据。静态研究（PE/编译信息、字符串、函数、反汇编、交叉引用、同目录 DLL）通过 shell 调用 worker.py 的 peinfo/strings/functions/disasm/xrefs 命令完成；injection.available 为 true 时表示 Frida 正在运行，可编写程序通过 frida_inject 注入并调试、验证运行时数据。injection 只带事件统计和最近几条预览；需要完整事件时传 injectionEvents（按脚本与 offset/limit 分页读取，每页默认 50 条、最多 200 条）。可用 next 建议界面操作，只展示给用户选择，不执行操作。",
+      "获取当前任务最新证据。静态研究（PE/编译信息、字符串、函数、反汇编、交叉引用、同目录 DLL）通过 shell 调用 worker.py 的 peinfo/strings/functions/disasm/xrefs 命令完成；用户明确要求启动或停止 Frida 观测时可用 frida_observe（action=start/stop，confirm=true）自行启停；injection.available 为 true 时表示 Frida 正在运行，可编写程序通过 frida_inject 注入并调试、验证运行时数据。injection 只带事件统计和最近几条预览；需要完整事件时传 injectionEvents（按脚本与 offset/limit 分页读取，每页默认 50 条、最多 200 条）。可用 next 建议界面操作，只展示给用户选择，不执行操作。",
     parameters: Type.Object({
       next: Type.Optional(
         Type.Union(["static", "run", "dynamic", "report", "export", "pick"].map((v) => Type.Literal(v))),
@@ -3252,11 +3337,11 @@ export function register(
     name: "frida_inject",
     label: "注入 Frida 脚本",
     description:
-      "Frida 观测运行中（分析助手聊天框下方「Frida 注入」开关已打开）时，把 AI 编写的 Frida JavaScript 程序注入当前进程。事件通过流式通道实时推送并保存在当前任务，保存不设返回条数或长度上限。" +
+      "Frida 观测运行中（可用 frida_observe 启动观测，或在分析助手聊天框下方打开「Frida 注入」开关）时，把 AI 编写的 Frida JavaScript 程序注入当前进程。事件通过流式通道实时推送并保存在当前任务，保存不设返回条数或长度上限。" +
       "action=inject 需要 script（最多 20000 字符，同时运行的脚本数量不限），注入后立即返回脚本编号（如 p1），send() 回传的数据随后实时到达；" +
       "action=events 分页读取事件（可用 id 过滤脚本，offset 指定起点，limit 指定条数，默认 50 条、最多 200 条）；action=unload 需要 id 卸载脚本；action=list 查看脚本；" +
       "action=register 把正在运行的脚本注册为分析助手工具栏「控制面板」视图的控制面板：需要 id（脚本编号）、title（面板标题）、可选 description 与 buttons（[{id, label}]，id 对应模板 handlers 中的函数名，用户点击按钮时执行该函数并把结果作为日志回传）。" +
-      "控制面板脚本模板见 templates/frida-panel.js。injection.available 为 false（Frida 未运行或观测已结束）时不能注入。",
+      "控制面板脚本模板见 templates/frida-panel.js。injection.available 为 false（Frida 未运行或观测已结束）时不能注入：用户明确要求启动观测时先调用 frida_observe action=start（confirm=true）。",
     parameters: Type.Object({
       action: Type.Optional(
         Type.Union(
@@ -3335,6 +3420,205 @@ export function register(
         const read = await flow.readInjections(c.id, params.id);
         const page = injectionEventPage(read.events ?? [], { offset: params.offset, limit: params.limit });
         return toolText({ ...read, ...page });
+      } catch (e) {
+        return toolText({ ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+    },
+  });
+  const observeSummary = (c: Case) => {
+    const d = c.dynamic;
+    return {
+      phase: c.phase,
+      status: d?.status,
+      pid: d?.pid,
+      mode: d?.mode,
+      samples: d?.samples,
+      elapsedMs: d?.elapsed,
+      modules: d?.first?.modules?.length,
+      report: !!c.report,
+      ...(c.error ? { error: c.error } : {}),
+    };
+  };
+  pi.registerTool({
+    name: "frida_observe",
+    label: "启动/停止 Frida 观测",
+    description:
+      "由分析助手自行启动或停止当前任务的 Frida 观测，不需要用户手动切换「Frida 注入」开关。" +
+      "action=start 启动 Frida Spawn 并开始观测（DLL 不能运行；已观测时直接返回当前状态）；" +
+      "action=stop 停止观测、结束仍在运行的注入脚本并生成报告（默认保留目标进程，closeTarget=true 时同时结束目标进程）。" +
+      "仅在用户明确要求启动或停止 Frida（或已同意启动）后才传 confirm=true；未传时返回提示，请先在对话中征得用户同意。" +
+      "如果样本清单要求管理员权限（requireAdministrator/highestAvailable）且 TracePi 当前不是管理员，action=start 会返回 needElevation=true 并安排管理员权限请求：Windows 会弹出 UAC 确认，用户点击「是」后 TracePi 以管理员身份重启并自动继续启动观测；不要因为 needElevation 重复调用本工具。",
+    parameters: Type.Object({
+      action: Type.Union(["start", "stop"].map((v) => Type.Literal(v)), {
+        description: "start 启动 Frida 观测；stop 停止观测并生成报告。",
+      }),
+      confirm: Type.Boolean({
+        description: "必须为 true：仅在用户明确要求启动或停止 Frida 观测后传入。",
+      }),
+      closeTarget: Type.Optional(
+        Type.Boolean({
+          description: "stop：同时结束本次启动的主进程，默认 false（保留程序运行）。",
+        }),
+      ),
+    }),
+    async execute(_id, params) {
+      const c = selection();
+      if (!c) return toolText({ ok: false, error: "当前没有打开的任务。" });
+      if (params.confirm !== true)
+        return toolText({
+          ok: false,
+          needConfirm: true,
+          error:
+            "需要用户明确确认：请先在对话中说明将要在本机运行程序并启动 Frida 观测（或停止观测并生成报告），征得用户同意后再调用 frida_observe 并传 confirm=true。",
+        });
+      if (params.action !== "start" && params.action !== "stop")
+        return toolText({ ok: false, error: "未知 action：" + String(params.action) });
+      const action = params.action;
+      try {
+        if (action === "stop") {
+          const next = await flow.finish(c.id, params.closeTarget === true);
+          return toolText({
+            ok: true,
+            action: "stop",
+            closedTarget: params.closeTarget === true,
+            ...observeSummary(next),
+            note: "Frida 观测已停止并生成报告，可用 reverse_evidence 读取报告与测试结果。",
+          });
+        }
+        if (c.phase === "observing")
+          return toolText({ ok: true, action: "start", alreadyObserving: true, ...observeSummary(c) });
+        if (c.sample?.kind === "dll")
+          return toolText({
+            ok: false,
+            action: "start",
+            error: "DLL 不能直接运行，只支持静态分析；请在加载它的 EXE 任务中启动 Frida 观测。",
+          });
+        const canElevate = runtime.isElevated?.() === false && typeof runtime.requestElevation === "function";
+        const level = c.sample?.elevation;
+        if ((level === "requireAdministrator" || level === "highestAvailable") && canElevate) {
+          runtime.requestElevation?.({ id: c.id });
+          return toolText({
+            ok: false,
+            action: "start",
+            needElevation: true,
+            elevation: level,
+            message:
+              `该程序要求管理员权限（${level}），当前 TracePi 未以管理员身份运行。已请求管理员权限：Windows 将弹出 UAC 确认，请用户在提示框中点击「是」；确认后 TracePi 会以管理员身份重启并自动回到当前任务继续启动 Frida 观测。用户取消 UAC 时需要重试。不要重复调用本工具。`,
+          });
+        }
+        const next = await flow.observe(c.id, c.sample.sha);
+        if (
+          next.phase !== "observing" &&
+          next.error &&
+          /0x0*2e4|ERROR_ELEVATION_REQUIRED|管理员权限/.test(next.error) &&
+          canElevate
+        ) {
+          runtime.requestElevation?.({ id: c.id });
+          return toolText({
+            ok: false,
+            action: "start",
+            needElevation: true,
+            error: next.error,
+            message:
+              "启动需要管理员权限（Win32 错误 740 / 0x2e4）。已请求管理员权限：Windows 将弹出 UAC 确认，请用户点击「是」；确认后 TracePi 会以管理员身份重启并自动继续启动 Frida 观测。不要重复调用本工具。",
+          });
+        }
+        const ok = next.phase === "observing" || next.phase === "ended";
+        return toolText({
+          ok,
+          action: "start",
+          ...observeSummary(next),
+          ...(next.phase === "observing"
+            ? { note: "Frida 观测已启动，可继续调用 frida_inject 注入脚本，或用 reverse_evidence 查看动态证据。" }
+            : {}),
+        });
+      } catch (e) {
+        return toolText({ ok: false, action, error: e instanceof Error ? e.message : String(e) });
+      }
+    },
+  });
+  const packagingSummary = (p: PackageSession) => ({
+    status: p.status,
+    stage: p.stage,
+    arch: p.arch,
+    port: p.port,
+    scripts: p.scripts,
+    dll: p.dllFile ? { file: p.dllFile, bytes: p.dllBytes, sha256: p.dllSha } : undefined,
+    error: p.error?.slice(0, 900),
+    buildLog: p.status === "failed" ? p.buildLog?.slice(-1600) : undefined,
+  });
+  const injectorSummary = (inj: InjectorSession | undefined) =>
+    inj
+      ? {
+          status: inj.status,
+          pid: inj.pid,
+          base: inj.base,
+          arch: inj.arch,
+          port: inj.port,
+          dll: inj.dllFile,
+          error: inj.error?.slice(0, 500),
+        }
+      : undefined;
+  pi.registerTool({
+    name: "package_injector",
+    label: "打包与重载注入器",
+    description:
+      "管理当前任务的 MinHook 打包与注入器测试会话，让注入助手自行重新编译并重载 DLL。" +
+      "action=build 用 cases/<任务 ID>/package/hooks.gen.cpp 重新编译 TracePiHooks.dll 并更新打包记录；" +
+      "action=start 启动注入器（用打包好的 DLL 启动目标进程并注入，返回目标 PID、基址与端口）；" +
+      "action=stop 停止注入器（调用 TracePiStop 停用钩子与 WebSocket，默认保留目标进程运行）；" +
+      "action=reload 一次完成打包重载：停止旧注入器、结束旧目标进程、重新编译 hooks.gen.cpp、启动新目标进程并注入新 DLL（适合修改源码后让新 DLL 生效）。" +
+      "修改 hooks.gen.cpp 后优先用本工具（而不是只运行 packager 脚本）以同步打包记录和注入器状态；build 在注入器运行或旧目标进程仍存活时会拒绝，请改用 reload。",
+    parameters: Type.Object({
+      action: Type.Union(["build", "start", "stop", "reload"].map((v) => Type.Literal(v)), {
+        description: "build 重新编译；start 启动注入；stop 停止注入（保留目标进程）；reload 重新编译并重载注入器（结束旧目标并启动新目标）。",
+      }),
+    }),
+    async execute(_id, params) {
+      const c = selection();
+      if (!c) return toolText({ ok: false, error: "当前没有打开的任务。" });
+      const id = c.id;
+      try {
+        const action: string = params.action || "reload";
+        if (action === "build") {
+          const live = flow.read(id);
+          const active = ["starting", "running", "stopping"].includes(live.injector?.status ?? "");
+          const target = flow.injectorTargetState(id);
+          if (active || (target.alive && target.matchesSample))
+            return toolText({
+              ok: false,
+              error:
+                "注入器正在运行或旧目标进程仍在占用 TracePiHooks.dll；请用 action=reload 重新编译并重载（会结束旧目标进程并启动新进程），或先 action=stop 并关闭旧目标进程。",
+            });
+          const built = await flow.rebuildPackage(id);
+          return toolText({ ok: built.packaging.status === "ready", packaging: packagingSummary(built.packaging) });
+        }
+        if (action === "stop") {
+          const stopped = await flow.stopInjector(id);
+          return toolText({ ok: true, injector: injectorSummary(stopped.injector) });
+        }
+        if (action === "start") {
+          const live = flow.read(id);
+          const active = ["starting", "running", "stopping"].includes(live.injector?.status ?? "");
+          const target = flow.injectorTargetState(id);
+          if (!active && target.alive && target.matchesSample)
+            return toolText({
+              ok: false,
+              error: `旧目标进程（PID ${target.pid}）仍在运行；请用 action=reload 重新编译并启动新目标进程，或先关闭旧目标进程。`,
+            });
+          const started = await flow.startInjector(id);
+          return toolText({ ok: true, injector: injectorSummary(started.injector) });
+        }
+        if (action === "reload") {
+          const result = await flow.reloadInjector(id);
+          return toolText({
+            ok: true,
+            packaging: packagingSummary(result.packaging),
+            injector: injectorSummary(result.injector),
+            ...(result.closedTarget ? { closedTarget: result.closedTarget } : {}),
+          });
+        }
+        return toolText({ ok: false, error: "未知 action：" + action });
       } catch (e) {
         return toolText({ ok: false, error: e instanceof Error ? e.message : String(e) });
       }

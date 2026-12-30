@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>TracePi · 注入器控制面板</title>
+    <link rel="icon" href="/logo.svg" />
+    <link rel="stylesheet" href="/panelpage.css" />
+    <script type="module" src="/injpanel.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand"><img src="/logo.svg" alt="" /><span class="brand-name">TracePi</span><span class="brand-sep">/</span><span class="brand-name">注入器</span><span class="brand-sep">/</span><span id="title">控制面板</span></div>
+      <span class="spacer"></span>
+      <span id="conn" class="conn">等待注入器启动…</span>
+      <span id="status" class="badge">—</span>
+    </header>
+    <main id="main"><p class="muted">正在读取控制面板…</p></main>
+    <footer>注入器控制面板：页面通过本机 WebSocket 直连 TracePiHooks.dll，左侧菜单选择操作，中间查看描述并执行、查看返回结果，右侧查看收到的消息内容与滚动日志。页面地址包含仅限当前任务与脚本的访问凭据，请勿外传。</footer>
+  </body>
+</html>

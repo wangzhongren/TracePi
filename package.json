@@ -8,7 +8,7 @@
   },
   "scripts": {
     "start": "node start.mjs",
-    "check": "tsc --strict --skipLibCheck --noEmit --allowImportingTsExtensions --module nodenext --target es2022 .pi/extensions/reverse.ts stream.ts && node --check start.mjs && node --check windows.mjs && node --check electron/main.mjs && node --check electron/preload.cjs && node --check models.mjs && node --check conversation.mjs && node --check recorder.mjs && node --check ui/ui.js && node --check ui/records.js && node --check ui/testpage.js && node --check ui/panelpage.js && node --check ui/panelhub.js",
+    "check": "tsc --strict --skipLibCheck --noEmit --allowImportingTsExtensions --module nodenext --target es2022 .pi/extensions/reverse.ts stream.ts && node --check start.mjs && node --check windows.mjs && node --check electron/main.mjs && node --check electron/preload.cjs && node --check models.mjs && node --check conversation.mjs && node --check recorder.mjs && node --check ui/ui.js && node --check ui/records.js && node --check ui/testpage.js && node --check ui/panelpage.js && node --check ui/injpanel.js && node --check ui/panelhub.js",
     "pi": "pi --no-approve --no-extensions --no-mcp --no-prompt-templates --no-skills --no-context-files --no-builtin-tools -e ./.pi/extensions/reverse.ts --skill ./.pi/skills/reverse",
     "test": "node --test test/*.test.mjs"
   },

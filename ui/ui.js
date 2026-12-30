@@ -151,23 +151,6 @@ const injectorWs = {
   events: [],
   result: null,
   inputs: {},
-  panel: {
-    script: "",
-    button: "",
-    drafts: {},
-    pending: "",
-    lastRun: null,
-    error: "",
-    replies: {},
-    tabsKey: "",
-    menuKey: "",
-    scriptSig: "",
-    descKey: "",
-    renderedResultHtml: null,
-    renderedMessageHtml: null,
-    renderedLogsSig: "",
-    emptyKey: "",
-  },
   pending: new Map(),
   ids: 0,
   retry: null,
@@ -326,8 +309,17 @@ async function task(label, fn) {
     busy = false;
   }
 }
+async function elevateAndResume(id, autoObserve = false) {
+  if (modal.open) modal.close();
+  await task("正在请求管理员权限，请在 Windows 提示框中点击「是」…", async () => {
+    const r = await api("elevate");
+    location.href =
+      r.origin + "/?case=" + encodeURIComponent(id) + (autoObserve ? "&observe=1" : "&frida=1");
+  });
+}
 function load(x) {
   if (x.cancelled) return;
+  if (pendingSyncId && x.record?.id === pendingSyncId) pendingSyncId = "";
   if (c?.id !== x.record?.id) {
     panelOpen = !narrow.matches;
     // 正在观测的任务默认打开 Frida 注入视图，其余任务默认显示静态分析。
@@ -658,7 +650,7 @@ function switchHtml(id, label, checked, disabled, title) {
   return `<label class="switch" title="${esc(title)}"><input type="checkbox" id="${id}" role="switch" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}><span class="knob"></span><span class="switch-label">${esc(label)}</span></label>`;
 }
 function fridaSwitch() {
-  if (assistantView === "inject") return injectorSwitch();
+  if (assistantView === "inject") return "";
   const on = live();
   const dll = s?.kind === "dll";
   const canStart = !!c && !dll && ["static", "failed", "complete", "ended"].includes(c.phase);
@@ -942,33 +934,6 @@ function injectorReadiness() {
   if (!["x64", "x86"].includes(s?.arch)) return "注入器仅支持 x64 / x86 样本。";
   return "";
 }
-function injectorSwitchState() {
-  const status = c?.injector?.status;
-  const active = ["starting", "running", "stopping"].includes(status);
-  const reason = injectorReadiness();
-  const disabled = active ? status !== "running" : !!reason;
-  let title;
-  if (!c) title = "请先选择程序";
-  else if (reason) title = reason;
-  else if (status === "starting") title = "注入器正在启动程序并注入 TracePiHooks.dll…";
-  else if (status === "stopping") title = "正在停止注入器会话…";
-  else if (active) title = "关闭：停止注入器会话并停用目标进程中的 TracePiHooks 钩子与 WebSocket（默认保留程序运行）";
-  else title = "打开并确认后：用注入器在本机运行程序并注入 TracePiHooks.dll（无沙箱）";
-  return { on: active, disabled, title };
-}
-function injectorSwitch() {
-  const state = injectorSwitchState();
-  return switchHtml("injector-switch", "注入器注入", state.on, state.disabled, state.title);
-}
-function syncInjectorCompose() {
-  const el = $("#injector-switch");
-  if (!el || !c) return;
-  const state = injectorSwitchState();
-  el.checked = state.on;
-  el.disabled = state.disabled;
-  const label = el.closest(".switch");
-  if (label) label.title = state.title;
-}
 function injectorConfirm() {
   if (!c || !s) return;
   const reason = injectorReadiness();
@@ -982,40 +947,49 @@ function injectorConfirm() {
     `<p class="target-path" dir="ltr">${esc(s.path)}</p>
     <p>将启动新的目标进程，并在挂起状态用注入器把 <code>${esc(p.dllFile || "TracePiHooks.dll")}</code>（${esc(s.arch || "")}）注入后恢复运行；DLL 会安装 MinHook 钩子并启动 WebSocket 服务 <code>ws://127.0.0.1:${esc(String(p.port))}</code>。</p>
     <div class="warning">${icon("alert")}<span>注入器会在本机直接运行目标程序，无沙箱。程序与钩子动作可读写文件、联网并留下子进程；仅运行可信且获授权的程序。</span></div>
-    <p class="muted">注入完成后会自动切到「测试」视图，可实时查看钩子、触发动作与事件；关闭「注入器注入」开关会调用 TracePiStop 停用钩子与 WebSocket，目标进程默认保留运行。</p>`,
+    <p class="muted">注入完成后会自动切到「测试」视图，可实时查看钩子、触发动作与事件；点击「停止注入」会调用 TracePiStop 停用钩子与 WebSocket，目标进程默认保留运行。</p>`,
     "确认注入",
     "injector-start",
   );
 }
-async function toggleInjector(el) {
-  if (el.checked) {
-    el.checked = false;
-    injectorConfirm();
-    return;
-  }
-  const status = c?.injector?.status;
-  if (!c || !["starting", "running"].includes(status)) {
-    el.checked = ["starting", "running", "stopping"].includes(status);
-    return;
-  }
-  await stopInjectorSession(el);
-}
-async function stopInjectorSession(el) {
+async function stopInjectorSession() {
   if (!c || !injectorActive()) return;
-  if (el) el.disabled = true;
-  try {
-    await task("正在停止注入器并停用 TracePiHooks 钩子…", async () => {
-      const x = await api("injector-stop", { id: c.id });
-      load(x);
-      toast("注入器会话已停止：钩子与 WebSocket 已停用（目标进程保留运行）。");
-    });
-  } finally {
-    if (el?.isConnected) {
-      const state = injectorSwitchState();
-      el.disabled = state.disabled;
-      el.checked = state.on;
-    }
-  }
+  await task("正在停止注入器并停用 TracePiHooks 钩子…", async () => {
+    const x = await api("injector-stop", { id: c.id });
+    load(x);
+    toast("注入器会话已停止：钩子与 WebSocket 已停用（目标进程保留运行）。");
+  });
+}
+function injectorTestPanelList() {
+  const p = c?.packaging;
+  if (!p || p.status !== "ready" || !Array.isArray(p.scripts) || !p.scripts.length) return "";
+  const scripts = p.scripts
+    .map((id) => {
+      const meta = (c.injections?.scripts ?? []).find((x) => x.id === id);
+      if (!meta?.panel) return null;
+      return {
+        id,
+        title: meta.panel.title || id,
+        purpose: meta.purpose || "",
+        buttons: Array.isArray(meta.panel.buttons) ? meta.panel.buttons.length : 0,
+      };
+    })
+    .filter(Boolean);
+  if (!scripts.length) return "";
+  return `<div class="injopen" id="injtest-panel-list">
+    <div class="injtest-section-title">控制面板 <span class="count">${scripts.length}</span><span class="spacer"></span><small class="muted">在独立页面中打开（控制台窗口标签页），页面直连 DLL WebSocket</small></div>
+    ${scripts
+      .map(
+        (s) => `<div class="injopen-row">
+      <div class="injopen-main">
+        <div class="injopen-title"><code>${esc(s.id)}</code><strong>${esc(s.title)}</strong><span class="badge">${s.buttons} 个操作</span></div>
+        <div class="injopen-purpose">${esc(s.purpose || "（脚本没有填写用途说明）")}</div>
+      </div>
+      <button class="outline" type="button" data-act="injector-open-panel" data-script="${esc(s.id)}">${icon("sliders")}打开控制面板</button>
+    </div>`,
+      )
+      .join("")}
+  </div>`;
 }
 function injectorTestCard() {
   const p = c?.packaging;
@@ -1028,7 +1002,7 @@ function injectorTestCard() {
   const port = inj?.port ?? p?.port;
   return `<section class="card injector-test-card" id="inject-test-card">
     <div class="card-head">${icon("play")}<h2>注入器测试</h2><span class="badge ${status === "running" ? "panel-live" : ""}">${esc(injectorStatusText(inj))}</span><span class="spacer"></span><small class="record-mode">${esc(s?.arch || "")}${port ? " · 端口 " + esc(String(port)) : ""}</small></div>
-    <div class="text"><p>用注入器在本机启动目标程序并注入已打包的 <code>TracePiHooks.dll</code>（挂起启动 → 远程 LoadLibrary → 恢复运行），然后在下方控制面板中直接执行打包脚本的菜单操作，并实时查看钩子与 WebSocket 事件。也可以在聊天框下方切换「注入器注入」开关执行同样的注入会话。</p>
+    <div class="text"><p>用注入器在本机启动目标程序并注入已打包的 <code>TracePiHooks.dll</code>（挂起启动 → 远程 LoadLibrary → 恢复运行），然后在下方实时测试钩子、动作与 WebSocket 事件；打包脚本的控制面板在独立页面中打开，页面会直连 DLL 执行操作并显示返回结果、消息与滚动日志。也可以让注入助手通过工具启动、停止或重载注入器。</p>
     ${inj?.error ? `<p class="bad">${esc(inj.error)}</p>` : ""}
     ${!ready && !active ? `<p class="bad">${esc(reason || "当前没有可测试的 TracePiHooks.dll。")}</p>` : ""}
     ${ready ? `<p class="muted">DLL ${esc(p.dllFile || "TracePiHooks.dll")}（${bytes(p.dllBytes || 0)}）· ${p.scripts?.length ?? 0} 个脚本 · 目标 ${esc(s.path)}</p>` : ""}</div>
@@ -1042,11 +1016,11 @@ function injectorTestCard() {
       <span class="spacer"></span>
       <small class="muted">${active ? `目标 PID ${esc(String(inj?.pid ?? "—"))}${inj?.base ? " · DLL 基址 " + esc(inj.base) : ""}` : status ? "上次会话：" + esc(injectorStatusText(inj)) : "尚未使用注入器"}</small>
     </div>
+    ${injectorTestPanelList()}
     ${
       status === "running"
         ? `<div class="injtest-ws" id="injtest-ws">
       <div id="injtest-ws-head"></div>
-      <div id="injtest-panels"></div>
       <div id="injtest-hooks"></div>
       <div id="injtest-actions"></div>
       <div id="injtest-result"></div>
@@ -1054,519 +1028,9 @@ function injectorTestCard() {
     </div>`
         : active
           ? `<div class="text"><p class="muted">${status === "stopping" ? "正在停止注入器会话…" : "注入器正在启动目标程序并注入 TracePiHooks.dll，完成后这里会自动连接 WebSocket 测试通道。"}</p></div>`
-          : `<div class="text"><p class="muted">${status ? "注入器已停止或目标进程已退出。" : "尚未注入。"}再次打开「注入器注入」开关会启动新的目标进程并重新连接测试通道；停止注入只停用钩子与 WebSocket，目标进程默认保留运行。</p></div>`
+          : `<div class="text"><p class="muted">${status ? "注入器已停止或目标进程已退出。" : "尚未注入。"}再次点击「启动并注入」会启动新的目标进程并重新连接测试通道；停止注入只停用钩子与 WebSocket，目标进程默认保留运行。</p></div>`
     }
   </section>`;
-}
-function injectorPanelModel() {
-  const actions = injectorWs.status?.actions ?? [];
-  const scriptsMeta = c?.injections?.scripts ?? [];
-  const packed = Array.isArray(c?.packaging?.scripts) ? c.packaging.scripts : [];
-  const order = [];
-  const seen = new Set();
-  const add = (id) => {
-    if (id && !seen.has(id)) {
-      seen.add(id);
-      order.push(id);
-    }
-  };
-  for (const id of packed) add(id);
-  for (const a of actions) add(a?.script || "");
-  if (!order.length) for (const s of scriptsMeta) if (s.panel) add(s.id);
-  const out = [];
-  for (const id of order) {
-    if (!id) continue;
-    const meta = scriptsMeta.find((s) => s.id === id);
-    const panel = meta?.panel;
-    const scriptActions = actions.filter(
-      (a) => a && (a.script === id || (!a.script && typeof a.id === "string" && a.id.startsWith(id + "_"))),
-    );
-    let buttons;
-    if (panel?.buttons?.length) {
-      buttons = panel.buttons.map((b) => {
-        const direct = scriptActions.find((a) => a.id === id + "_" + b.id);
-        const suffix = scriptActions.find((a) => typeof a.id === "string" && a.id.endsWith("_" + b.id));
-        const byLabel = scriptActions.find((a) => a.label && b.label && a.label === b.label);
-        const act = direct || suffix || byLabel || null;
-        return { ...b, actionId: act?.id || "", available: !!act };
-      });
-    } else {
-      buttons = scriptActions.map((a) => {
-        const prefix = id + "_";
-        const bid = typeof a.id === "string" && a.id.startsWith(prefix) ? a.id.slice(prefix.length) : String(a.id || "");
-        return { id: bid, label: a.label || bid, description: "", actionId: a.id, available: true };
-      });
-    }
-    if (!buttons.length) continue;
-    out.push({
-      id,
-      title: panel?.title || id,
-      purpose: meta?.purpose || panel?.description || "",
-      description: panel?.description || "",
-      buttons,
-    });
-  }
-  return out;
-}
-function injectorMatchedActionIds() {
-  const ids = new Set();
-  for (const s of injectorPanelModel()) for (const b of s.buttons) if (b.actionId) ids.add(b.actionId);
-  return ids;
-}
-function injcpContext() {
-  const model = injectorPanelModel();
-  const p = injectorWs.panel;
-  let script = model.find((s) => s.id === p.script);
-  if (!script) {
-    script = model[0];
-    if (script) p.script = script.id;
-  }
-  let btn = script?.buttons.find((b) => b.id === p.button);
-  if (!btn && script) {
-    btn = script.buttons[0];
-    p.button = btn?.id || "";
-  }
-  return { model, script: script || null, btn: btn || null };
-}
-function injcpDraftKey(script, btn) {
-  return script.id + ":" + btn.id;
-}
-function injcpDraft(script, btn) {
-  if (!btn) return "";
-  const key = injcpDraftKey(script, btn);
-  if (Object.prototype.hasOwnProperty.call(injectorWs.panel.drafts, key)) return injectorWs.panel.drafts[key];
-  return btn.input?.default || "";
-}
-function injcpTime(value) {
-  const t = Number(value);
-  if (!Number.isFinite(t) || t <= 0) return "—";
-  const d = new Date(t);
-  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleTimeString("zh-CN", { hour12: false });
-}
-function injcpDataObj(data) {
-  if (typeof data === "string") {
-    try {
-      return JSON.parse(data);
-    } catch {
-      return null;
-    }
-  }
-  return data && typeof data === "object" ? data : null;
-}
-function injcpPanelEnv(data) {
-  const obj = injcpDataObj(data);
-  return obj && obj.tracePi === "panel" && typeof obj.action === "string" ? obj : null;
-}
-function injcpPretty(value) {
-  if (typeof value === "string") {
-    try {
-      return JSON.stringify(JSON.parse(value), null, 2);
-    } catch {
-      return value;
-    }
-  }
-  if (value === undefined) return "";
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return String(value ?? "");
-  }
-}
-function injcpEventsOf(scriptId) {
-  return injectorWs.events.filter((e) => e && e.script === scriptId);
-}
-function injcpLastSeq() {
-  const events = injectorWs.events;
-  return events.length ? events[events.length - 1].seq ?? 0 : 0;
-}
-function injcpFindResult(scriptId, action, baselineSeq = 0) {
-  const events = injectorWs.events;
-  for (let i = events.length - 1; i >= 0; i--) {
-    const e = events[i];
-    if (!e || e.script !== scriptId) continue;
-    if (baselineSeq && (e.seq ?? 0) <= baselineSeq) continue;
-    const obj = injcpPanelEnv(e.data);
-    if (!obj) continue;
-    if (action && obj.action !== action) continue;
-    return { env: obj, seq: e.seq, time: e.time };
-  }
-  if (action) {
-    const reply = injectorWs.panel.replies[scriptId + ":" + action];
-    if (reply) return { env: reply, seq: null, time: reply.at };
-  }
-  return null;
-}
-function injcpButtonLabel(script, id) {
-  return script?.buttons.find((b) => b.id === id)?.label || id;
-}
-function injcpEventError(e) {
-  if (!e) return false;
-  const obj = injcpPanelEnv(e.data);
-  if (obj) return obj.ok === false;
-  return e.phase === "error";
-}
-function injcpEventTag(e) {
-  if (e.hook) return e.phase || "hook";
-  if (e.phase === "message") return "send";
-  return e.phase || "事件";
-}
-function injcpRenderPanelResult(env, run, script, found) {
-  const ok = env.ok !== false;
-  const inputText =
-    typeof env.input === "string" ? env.input : run && run.action === env.action && typeof run.input === "string" ? run.input : null;
-  const body = ok
-    ? env.result === undefined
-      ? "（处理函数没有返回数据）"
-      : injcpPretty(env.result)
-    : String(env.error ?? "操作失败");
-  const label = run && run.action === env.action ? run.label : injcpButtonLabel(script, env.action);
-  const meta = found?.seq != null ? `采样 #${esc(String(found.seq))} · ${esc(injcpTime(found.time))}` : found?.time ? esc(injcpTime(found.time)) : "";
-  return `<div class="injcp-result-head"><b>${esc(label)}</b><code>${esc(env.action)}</code><span class="badge ${ok ? "ok" : "fail"}">${ok ? "成功" : "失败"}</span><span class="muted">${ok ? "返回结果" : "错误信息"}</span></div>
-    ${inputText !== null ? `<div class="injcp-result-input"><span class="muted">输入</span><code>${esc(inputText === "" ? "（空）" : inputText)}</code></div>` : ""}
-    <pre${ok ? "" : ' class="injcp-result-error"'}>${esc(body)}</pre>
-    ${meta ? `<div class="injcp-result-meta">${meta}</div>` : ""}`;
-}
-function renderInjcpDesc(script, btn) {
-  const host = $("#injcp-desc");
-  if (!host) return;
-  const badge = $("#injcp-desc-badge");
-  if (!btn) {
-    if (badge) badge.innerHTML = "";
-    host.innerHTML = `<p class="injcp-empty">左侧没有可执行的操作。</p>
-      <div class="exec-row"><button class="exec-btn" id="injcp-exec-btn" type="button" data-act="injcp-run" disabled>${icon("play")}<span>执行</span></button><span class="exec-msg" id="injcp-op-msg" role="status"></span></div>`;
-    paintInjcpExec();
-    return;
-  }
-  if (badge) badge.innerHTML = `<code>${esc(btn.id)}</code>`;
-  const inp = btn.input;
-  let inputHtml = "";
-  if (inp) {
-    const value = injcpDraft(script, btn);
-    const max = 4000;
-    const control = inp.multiline
-      ? `<textarea id="injcp-input" class="injcp-input-control" data-injcp-input="1" rows="4" maxlength="${max}" placeholder="${esc(inp.placeholder || "")}" spellcheck="false">${esc(value)}</textarea>`
-      : `<input id="injcp-input" class="injcp-input-control" data-injcp-input="1" type="text" maxlength="${max}" placeholder="${esc(inp.placeholder || "")}" value="${esc(value)}" autocomplete="off" spellcheck="false">`;
-    inputHtml = `<div class="injcp-field">
-      <label class="injcp-field-label" for="injcp-input"><span>${esc(inp.label || "输入内容")}${inp.required !== false ? '<span class="req" title="必填">*</span>' : '<span class="optional">可选</span>'}</span><span class="injcp-field-count" id="injcp-input-count"></span></label>
-      ${control}
-      <div class="injcp-field-hint">${inp.multiline ? "支持多行输入，按 Ctrl+Enter 执行" : "按 Enter 执行"}</div>
-    </div>`;
-  }
-  const desc = btn.description || script.description || "执行此操作并在下方查看返回结果。";
-  host.innerHTML = `<h3 class="injcp-desc-title">${esc(btn.label)}</h3>
-    <p class="injcp-desc-text">${esc(desc)}</p>
-    ${btn.available ? "" : '<p class="warn">当前 DLL 未注册该动作，无法执行；请重新打包并启动注入器。</p>'}
-    ${inputHtml}
-    <div class="exec-row"><button class="exec-btn" id="injcp-exec-btn" type="button" data-act="injcp-run">${icon("play")}<span>执行</span></button><span class="exec-msg" id="injcp-op-msg" role="status"></span></div>`;
-  updateInjcpInputCount();
-  paintInjcpExec();
-}
-function updateInjcpInputCount() {
-  const el = $("#injcp-input");
-  const out = $("#injcp-input-count");
-  if (el && out) out.textContent = el.value.length + " / 4000";
-}
-function injcpSocketOpen() {
-  return injectorWs.state === "open" && !!injectorWs.sock && injectorWs.sock.readyState === WebSocket.OPEN;
-}
-function injcpExecState() {
-  const p = injectorWs.panel;
-  const { script, btn } = injcpContext();
-  const open = injcpSocketOpen();
-  let reason = "";
-  if (!btn) reason = "没有可执行的操作";
-  else if (!script) reason = "没有可用的脚本";
-  else if (!btn.available) reason = "当前 DLL 未注册该动作";
-  else if (!open) reason = "测试连接未就绪，无法执行";
-  else if (p.pending && p.pending !== btn.id) reason = "正在执行其他操作…";
-  else if (p.pending === btn.id) reason = "正在执行…";
-  else if (btn.input && btn.input.required !== false && !injcpDraft(script, btn).trim())
-    reason = "请先填写「" + (btn.input.label || "输入内容") + "」";
-  return { reason, busy: p.pending === btn.id, open, script, btn };
-}
-function paintInjcpExec() {
-  const el = $("#injcp-exec-btn");
-  if (!el) return;
-  const p = injectorWs.panel;
-  const { reason, busy, open, script, btn } = injcpExecState();
-  el.disabled = !!reason;
-  el.title = reason || "通过 DLL WebSocket 在目标进程中执行此操作";
-  el.classList.toggle("busy", busy);
-  const label = el.querySelector("span");
-  if (label) label.textContent = busy ? "执行中…" : "执行";
-  const msg = $("#injcp-op-msg");
-  if (!msg) return;
-  let text = "";
-  let cls = "";
-  const run = p.lastRun;
-  if (p.error) {
-    text = p.error;
-    cls = "err";
-  } else if (p.pending && btn && p.pending === btn.id) text = "正在执行操作…";
-  else if (p.pending) text = "正在执行其他操作…";
-  else if (!btn) text = "";
-  else if (!btn.available) {
-    text = "当前 DLL 未注册该动作";
-    cls = "err";
-  } else if (!open) text = "WebSocket 未连接，只能查看历史记录";
-  else if (run && run.script === script?.id && run.action === btn.id) {
-    if (run.phase === "error") {
-      text = run.error || "操作失败";
-      cls = "err";
-    } else if (run.phase === "done") {
-      const found = injcpFindResult(script.id, run.action, run.baselineSeq || 0);
-      if (found && found.env.ok === false) {
-        text = "操作返回失败：" + (found.env.error || "未知错误");
-        cls = "err";
-      } else text = "已执行：" + run.label;
-    } else if (run.phase === "waiting") text = "已下发操作，等待 DLL 返回…";
-    else text = "正在下发操作…";
-  }
-  msg.textContent = text;
-  msg.className = "exec-msg " + cls;
-}
-function paintInjcpResult() {
-  const host = $("#injcp-result");
-  if (!host) return;
-  const p = injectorWs.panel;
-  const { script } = injcpContext();
-  if (!script) return;
-  const run = p.lastRun && p.lastRun.script === script.id ? p.lastRun : null;
-  let html;
-  if (!run) {
-    const latest = injcpFindResult(script.id, "");
-    html = latest
-      ? injcpRenderPanelResult(latest.env, null, script, latest)
-      : '<p class="injcp-empty">在左侧菜单选择操作并点击「执行」，返回结果会显示在这里。</p>';
-  } else if (run.phase === "error") {
-    html = `<div class="injcp-result-head"><b>${esc(run.label)}</b><code>${esc(run.action)}</code><span class="badge fail">失败</span><span class="muted">错误信息</span></div><pre class="injcp-result-error">${esc(run.error || "操作失败")}</pre>`;
-  } else if (run.phase === "sending") {
-    html = `<div class="injcp-result-pending"><span class="injcp-spinner"></span>正在执行操作「${esc(run.label)}」…</div>`;
-  } else {
-    const found = injcpFindResult(script.id, run.action, run.baselineSeq || 0);
-    html = found
-      ? injcpRenderPanelResult(found.env, run, script, found)
-      : `<div class="injcp-result-pending"><span class="injcp-spinner"></span>已下发操作「${esc(run.label)}」，等待 DLL 返回结果…</div>`;
-  }
-  if (html === p.renderedResultHtml) return;
-  p.renderedResultHtml = html;
-  host.innerHTML = html;
-}
-function paintInjcpMessage() {
-  const host = $("#injcp-message");
-  if (!host) return;
-  const p = injectorWs.panel;
-  const { script } = injcpContext();
-  if (!script) return;
-  const events = injcpEventsOf(script.id);
-  const e = events.at(-1);
-  const sub = $("#injcp-message-sub");
-  let html;
-  if (!e) {
-    if (sub) sub.textContent = "";
-    html = '<p class="injcp-empty">尚未收到脚本消息。脚本回传与钩子事件会显示在这里。</p>';
-  } else {
-    if (sub) sub.textContent = "最新 1 条";
-    const bad = injcpEventError(e);
-    html = `<div class="injcp-msg-meta"><span class="badge ${bad ? "fail" : ""}">${esc(bad ? "错误" : injcpEventTag(e))}</span><span class="muted">#${esc(String(e.seq ?? ""))} · ${esc(injcpTime(e.time))}</span></div><pre class="injcp-message-content">${esc(injcpPretty(e.data))}</pre>`;
-  }
-  if (html === p.renderedMessageHtml) return;
-  p.renderedMessageHtml = html;
-  host.innerHTML = html;
-}
-function injcpLogItemHtml(e) {
-  const bad = injcpEventError(e);
-  return `<div class="injcp-log${bad ? " err" : ""}"><span class="injcp-log-meta">#${esc(String(e.seq ?? ""))} · ${esc(injcpTime(e.time))} · ${esc(injcpEventTag(e))}</span><pre>${esc(injcpPretty(e.data))}</pre></div>`;
-}
-function paintInjcpLogs() {
-  const list = $("#injcp-logs");
-  if (!list) return;
-  const p = injectorWs.panel;
-  const { script } = injcpContext();
-  if (!script) return;
-  const events = injcpEventsOf(script.id);
-  const count = $("#injcp-log-count");
-  if (count) count.textContent = String(events.length);
-  const sig = `${script.id}#${events.length}#${events[0]?.seq ?? ""}#${events.at(-1)?.seq ?? ""}`;
-  if (sig === p.renderedLogsSig) return;
-  p.renderedLogsSig = sig;
-  if (!events.length) {
-    list.innerHTML = '<div class="injcp-log-empty">尚无日志。脚本回传与钩子事件会实时显示在这里。</div>';
-    return;
-  }
-  const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
-  list.innerHTML = events.map(injcpLogItemHtml).join("");
-  if (nearBottom) list.scrollTop = list.scrollHeight;
-}
-function injcpShellHtml() {
-  return `<div class="injcp" id="injcp">
-    <div class="injcp-head">
-      <div class="injtest-section-title">控制面板<span class="spacer"></span><small class="muted">通过 DLL WebSocket 实时执行，与「分析助手 → 控制面板」的菜单一致</small></div>
-      <div class="injcp-tabs" id="injcp-tabs"></div>
-    </div>
-    <div class="injcp-layout">
-      <div class="injcp-side">
-        <section class="card injcp-card">
-          <div class="injcp-card-head"><h3>菜单</h3><span class="count" id="injcp-menu-count">0</span><span class="spacer"></span><small class="muted">选择操作</small></div>
-          <div class="injcp-menu-list" id="injcp-menu"></div>
-        </section>
-        <section class="card injcp-card">
-          <div class="injcp-card-head"><h3>脚本</h3><span class="spacer"></span><code id="injcp-script-id"></code></div>
-          <div class="injcp-script-body" id="injcp-script"></div>
-        </section>
-      </div>
-      <section class="injcp-center">
-        <section class="card injcp-card">
-          <div class="injcp-card-head"><h3>描述</h3><span class="spacer"></span><span id="injcp-desc-badge"></span></div>
-          <div class="injcp-desc-body" id="injcp-desc"></div>
-        </section>
-        <section class="card injcp-card">
-          <div class="injcp-card-head"><h3>返回结果</h3><span class="spacer"></span><small class="muted">最近一次执行的操作</small></div>
-          <div class="injcp-result-body" id="injcp-result"></div>
-        </section>
-      </section>
-      <section class="injcp-right">
-        <section class="card injcp-card">
-          <div class="injcp-card-head"><h3>收到的消息内容</h3><span class="spacer"></span><small class="muted" id="injcp-message-sub"></small></div>
-          <div class="injcp-message-body" id="injcp-message"></div>
-        </section>
-        <section class="card injcp-card injcp-logs-card">
-          <div class="injcp-card-head"><h3>滚动日志</h3><span class="count" id="injcp-log-count">0</span><span class="spacer"></span><small class="muted">实时回传</small></div>
-          <div class="injcp-log-list" id="injcp-logs"></div>
-        </section>
-      </section>
-    </div>
-  </div>`;
-}
-function paintInjectorPanels() {
-  const host = $("#injtest-panels");
-  if (!host) return;
-  const p = injectorWs.panel;
-  const model = injectorPanelModel();
-  if (!model.length) {
-    if (p.emptyKey !== "1") {
-      p.emptyKey = "1";
-      host.innerHTML = `<div class="injcp"><div class="injtest-section-title">控制面板</div><p class="muted">DLL 尚未注册控制面板动作，或当前打包未包含带控制面板的脚本。下方「钩子」与「事件」仍可查看实时状态。</p></div>`;
-    }
-    return;
-  }
-  p.emptyKey = "";
-  const { script, btn } = injcpContext();
-  if (!script) return;
-  if (!host.querySelector("#injcp")) {
-    host.innerHTML = injcpShellHtml();
-    p.tabsKey = "";
-    p.menuKey = "";
-    p.scriptSig = "";
-    p.descKey = "";
-    p.renderedResultHtml = null;
-    p.renderedMessageHtml = null;
-    p.renderedLogsSig = "";
-  }
-  const tabsKey = script.id + "|" + model.map((s) => `${s.id}:${s.title}`).join("|");
-  const tabs = $("#injcp-tabs");
-  if (tabs && p.tabsKey !== tabsKey) {
-    p.tabsKey = tabsKey;
-    tabs.innerHTML = model
-      .map(
-        (s) =>
-          `<button class="injcp-tab${s.id === script.id ? " on" : ""}" type="button" data-act="injcp-tab" data-script="${esc(s.id)}" title="${esc(s.title)}"><code>${esc(s.id)}</code><span class="injcp-tab-title">${esc(s.title)}</span><span class="count">${s.buttons.length}</span></button>`,
-      )
-      .join("");
-  }
-  const menuKey = script.id + "#" + (btn?.id || "") + "#" + script.buttons.map((b) => `${b.id}:${b.available ? b.actionId || "1" : "0"}`).join(",");
-  const menu = $("#injcp-menu");
-  if (menu && p.menuKey !== menuKey) {
-    p.menuKey = menuKey;
-    menu.innerHTML =
-      script.buttons
-        .map(
-          (b) =>
-            `<button class="injcp-menu-item${b.id === btn?.id ? " active" : ""}${b.available ? "" : " unavailable"}" type="button" data-act="injcp-select" data-button="${esc(b.id)}" title="${esc(b.description || b.label)}"><span class="injcp-menu-label">${esc(b.label)}</span><span class="injcp-menu-meta"><code>${esc(b.id)}</code>${b.input ? '<span class="tag">需输入</span>' : ""}${b.available ? "" : '<span class="tag warn-tag">未注册</span>'}</span></button>`,
-        )
-        .join("") || '<div class="injcp-menu-empty">没有注册操作</div>';
-    const count = $("#injcp-menu-count");
-    if (count) count.textContent = String(script.buttons.length);
-  }
-  const events = injcpEventsOf(script.id);
-  const scriptSig = `${script.id}#${events.length}#${script.purpose || ""}`;
-  const scriptInfo = $("#injcp-script");
-  if (scriptInfo && p.scriptSig !== scriptSig) {
-    p.scriptSig = scriptSig;
-    const sid = $("#injcp-script-id");
-    if (sid) sid.textContent = script.id;
-    scriptInfo.innerHTML = `<p class="injcp-purpose">${esc(script.purpose || "（脚本没有填写用途说明）")}</p><div class="muted">已打包脚本 · 回传 ${events.length} 条</div>`;
-  }
-  const descKey = `${script.id}#${btn?.id || ""}#${btn?.available ? btn?.actionId || "" : "0"}#${JSON.stringify(btn?.input || null)}`;
-  if (p.descKey !== descKey || !$("#injcp-desc")?.childNodes.length) {
-    p.descKey = descKey;
-    renderInjcpDesc(script, btn);
-  }
-  paintInjcpExec();
-  paintInjcpResult();
-  paintInjcpMessage();
-  paintInjcpLogs();
-}
-function runInjcpAction() {
-  const p = injectorWs.panel;
-  if (p.pending) return;
-  const { script, btn } = injcpContext();
-  if (!script || !btn) return;
-  if (!btn.available) {
-    p.error = "当前 DLL 未注册该动作，无法执行。";
-    paintInjcpExec();
-    return;
-  }
-  if (!injcpSocketOpen()) {
-    p.error = "测试连接未就绪，无法执行操作。";
-    paintInjcpExec();
-    return;
-  }
-  const inp = btn.input;
-  const value = inp ? injcpDraft(script, btn) : undefined;
-  if (inp && value.length > 4000) {
-    p.error = "输入内容不能超过 4000 个字符。";
-    paintInjcpExec();
-    return;
-  }
-  if (inp && inp.required !== false && !value.trim()) {
-    p.error = "请输入「" + (inp.label || "输入内容") + "」后再执行。";
-    paintInjcpExec();
-    $("#injcp-input")?.focus();
-    return;
-  }
-  p.error = "";
-  p.pending = btn.id;
-  p.lastRun = {
-    script: script.id,
-    action: btn.id,
-    actionId: btn.actionId,
-    label: btn.label,
-    input: inp ? value : undefined,
-    phase: "sending",
-    error: "",
-    baselineSeq: injcpLastSeq(),
-  };
-  delete p.replies[script.id + ":" + btn.id];
-  paintInjcpResult();
-  paintInjcpExec();
-  const id = sendInjectorCmd(
-    "action",
-    { action: btn.actionId, args: inp ? { input: value } : {} },
-    "cp-action",
-    { scriptId: script.id, buttonId: btn.id, actionId: btn.actionId },
-    { quiet: true },
-  );
-  if (!id) {
-    p.pending = "";
-    p.lastRun.phase = "error";
-    p.lastRun.error = "测试连接尚未建立：请确认「注入器注入」正在运行。";
-    paintInjcpResult();
-    paintInjcpExec();
-    return;
-  }
-  p.lastRun.phase = "waiting";
-  paintInjcpExec();
 }
 function injectorWsHeadHtml() {
   const ws = injectorWs;
@@ -1605,19 +1069,21 @@ function injectorHooksHtml() {
   }`;
 }
 function injectorActionsHtml() {
-  const matched = injectorMatchedActionIds();
-  const actions = (injectorWs.status?.actions ?? []).filter((a) => a && !matched.has(a.id));
-  if (!actions.length) return "";
-  return `<div class="injtest-section-title">其他动作 <span class="count">${actions.length}</span></div>
-  <div class="injtest-actions-list">${actions
-    .map(
-      (a) => `<div class="injtest-action-row">
+  const actions = injectorWs.status?.actions ?? [];
+  return `<div class="injtest-section-title">动作 <span class="count">${actions.length}</span></div>
+  ${
+    actions.length
+      ? `<div class="injtest-actions-list">${actions
+          .map(
+            (a) => `<div class="injtest-action-row">
     <div class="injtest-action-name"><code>${esc(a.id)}</code> <span class="muted">${esc(a.script || "")}${a.label ? " · " + esc(a.label) : ""}</span></div>
     <input type="text" data-injector-input="${esc(a.id)}" value="${esc(injectorWs.inputs[a.id] || "")}" placeholder="可选输入（作为动作的 input，例如 1|20）" aria-label="动作 ${esc(a.id)} 的输入">
     <button class="outline" type="button" data-act="injector-action" data-action="${esc(a.id)}">${icon("play")}执行</button>
   </div>`,
-    )
-    .join("")}</div>`;
+          )
+          .join("")}</div>`
+      : '<p class="muted">DLL 尚未注册动作。</p>'
+  }`;
 }
 function injectorResultHtml() {
   const item = injectorWs.result;
@@ -1658,7 +1124,6 @@ function paintInjectorWs(part = "all") {
     const result = $("#injtest-result");
     if (result) result.innerHTML = injectorResultHtml();
   }
-  if (part === "all" || part === "events" || part === "panels") paintInjectorPanels();
   if (part === "all" || part === "events") paintInjectorEvents();
 }
 function paintInjectorEvents() {
@@ -1690,10 +1155,6 @@ function closeInjectorSocket() {
   injectorWs.events = [];
   injectorWs.result = null;
   injectorWs.pending.clear();
-  injectorWs.panel.pending = "";
-  injectorWs.panel.lastRun = null;
-  injectorWs.panel.error = "";
-  injectorWs.panel.replies = {};
   if (sock) {
     sock.onopen = sock.onmessage = sock.onclose = sock.onerror = null;
     try {
@@ -1713,7 +1174,7 @@ function scheduleInjectorRetry() {
 function sendInjectorCmd(cmd, fields = {}, kind = cmd, extra = {}, opts = {}) {
   const sock = injectorWs.sock;
   if (!sock || sock.readyState !== WebSocket.OPEN) {
-    if (!opts.quiet) toast("测试连接尚未建立：请确认「注入器注入」正在运行。");
+    if (!opts.quiet) toast("测试连接尚未建立：请确认注入器正在运行（可在「测试」视图点击「启动并注入」或让注入助手启动/重载）。");
     return "";
   }
   const id = String(++injectorWs.ids);
@@ -1729,20 +1190,6 @@ function handleInjectorMessage(msg) {
     injectorWs.result = null;
     injectorWs.events = [];
     injectorWs.pending.clear();
-    Object.assign(injectorWs.panel, {
-      pending: "",
-      lastRun: null,
-      error: "",
-      replies: {},
-      tabsKey: "",
-      menuKey: "",
-      scriptSig: "",
-      descKey: "",
-      renderedResultHtml: null,
-      renderedMessageHtml: null,
-      renderedLogsSig: "",
-      emptyKey: "",
-    });
     paintInjectorWs("all");
     if (injectorWs.poll) clearInterval(injectorWs.poll);
     injectorWs.poll = setInterval(() => {
@@ -1758,19 +1205,7 @@ function handleInjectorMessage(msg) {
     injectorWs.events.push(msg);
     if (injectorWs.events.length > 300) injectorWs.events = injectorWs.events.slice(-300);
     injectorWs.events.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
-    const panelState = injectorWs.panel;
-    const env = msg.script ? injcpPanelEnv(msg.data) : null;
-    if (
-      env &&
-      panelState.lastRun &&
-      panelState.lastRun.phase !== "error" &&
-      env.action === panelState.lastRun.action &&
-      (!env.script || env.script === panelState.lastRun.script)
-    ) {
-      panelState.lastRun.phase = "done";
-    }
     paintInjectorEvents();
-    paintInjectorPanels();
     return;
   }
   if (msg.type !== "reply") return;
@@ -1783,12 +1218,10 @@ function handleInjectorMessage(msg) {
       if (info?.quiet) {
         paintInjectorWs("head");
         paintInjectorWs("hooks");
-        paintInjectorWs("panels");
       } else {
         paintInjectorWs("head");
         paintInjectorWs("hooks");
         paintInjectorWs("actions");
-        paintInjectorWs("panels");
       }
     } else if (!info?.quiet) {
       injectorWs.result = { label: "刷新状态", payload: { ok: false, error: msg.error || "刷新状态失败" } };
@@ -1809,42 +1242,12 @@ function handleInjectorMessage(msg) {
     }
     return;
   }
-  if (kind === "cp-action") {
-    const panelState = injectorWs.panel;
-    const key = `${info?.scriptId || ""}:${info?.buttonId || ""}`;
-    let env;
-    if (msg.ok) {
-      const res = msg.result;
-      env =
-        res && typeof res === "object" && res.tracePi === "panel"
-          ? res
-          : { tracePi: "panel", script: info?.scriptId || "", action: info?.buttonId || "", ok: true, result: res };
-    } else {
-      env = { tracePi: "panel", script: info?.scriptId || "", action: info?.buttonId || "", ok: false, error: msg.error || "动作执行失败" };
-    }
-    env.at = Date.now();
-    if (info?.buttonId) panelState.replies[key] = env;
-    const run = panelState.lastRun;
-    if (run && run.script === info?.scriptId && run.action === info?.buttonId) {
-      if (msg.ok) run.phase = "done";
-      else {
-        run.phase = "error";
-        run.error = msg.error || "动作执行失败";
-      }
-    }
-    if (panelState.pending === info?.buttonId) panelState.pending = "";
-    paintInjectorWs("panels");
-    sendInjectorCmd("list", {}, "list", {}, { quiet: true });
-    sendInjectorCmd("events", { since: 0, limit: 300 }, "events");
-    return;
-  }
   if (kind === "action") {
     injectorWs.result = {
       label: `动作 ${info?.action || ""}`,
       payload: msg.ok ? msg.result : { ok: false, error: msg.error || "动作执行失败" },
     };
     paintInjectorWs("result");
-    paintInjectorWs("panels");
     sendInjectorCmd("list", {}, "list", {}, { quiet: true });
     sendInjectorCmd("events", { since: 0, limit: 300 }, "events");
     return;
@@ -1900,24 +1303,7 @@ function connectInjectorSocket() {
   if (previousCase !== caseId) {
     injectorWs.inputs = {};
     injectorWs.result = null;
-    injectorWs.panel.script = "";
-    injectorWs.panel.button = "";
-    injectorWs.panel.drafts = {};
   }
-  Object.assign(injectorWs.panel, {
-    pending: "",
-    lastRun: null,
-    error: "",
-    replies: {},
-    tabsKey: "",
-    menuKey: "",
-    scriptSig: "",
-    descKey: "",
-    renderedResultHtml: null,
-    renderedMessageHtml: null,
-    renderedLogsSig: "",
-    emptyKey: "",
-  });
   injectorWs.status = null;
   injectorWs.events = [];
   injectorWs.state = "connecting";
@@ -1965,9 +1351,6 @@ function connectInjectorSocket() {
     }
     injectorWs.state = "closed";
     injectorWs.error = "WebSocket 连接已断开（目标进程可能已退出或注入器已停止）。";
-    if (["sending", "waiting"].includes(injectorWs.panel.lastRun?.phase)) injectorWs.panel.lastRun = null;
-    injectorWs.panel.pending = "";
-    injectorWs.panel.replies = {};
     paintInjectorWs("all");
     scheduleInjectorRetry();
   };
@@ -2323,12 +1706,12 @@ function injectIntro() {
   if (!c)
     return `<div class="welcome"><img src="/logo.svg" width="52" alt="">
     <h2>注入助手</h2>
-    <p>选择程序后，可以让注入助手编写并测试 Frida 注入脚本、注册控制面板，或开启 MinHook 打包会话生成带 WebSocket 服务的 DLL；打包完成后可在「测试」视图用「注入器注入」验证钩子、动作与事件。</p>
+    <p>选择程序后，可以让注入助手编写并测试 Frida 注入脚本、注册控制面板，或开启 MinHook 打包会话生成带 WebSocket 服务的 DLL；打包完成后可在「测试」视图启动并注入，验证钩子、动作与事件。</p>
     <button class="primary" data-act="new">${icon("file")}选择程序</button></div><div id="chat"></div>`;
   const p = c.packaging;
   return `<div class="summary"><div class="intro">${icon("spark")}注入助手</div>
     <p>负责编写和测试 Frida 注入脚本、注册控制面板，以及把选中的双向控制面板脚本转换为 MinHook 原生钩子并编译为带 WebSocket 服务的 DLL。</p>
-    <div class="note">${live() ? "Frida 正在运行，可直接让注入助手编写并注入脚本；工具栏的「注入脚本」「打包脚本」「打包会话」可分别查看脚本、勾选要打包的脚本并开启打包。" : c.injections?.scripts?.length ? "已有注入脚本可在工具栏的「注入脚本」查看用途与源码、在「打包脚本」勾选要转换的脚本、在「打包会话」开启打包；需要在 Frida 观测中继续注入测试时，请切换到分析助手并打开聊天框下方的「Frida 注入」开关。" : "需要编写并注入 Frida 脚本时，请切换到分析助手并打开聊天框下方的「Frida 注入」开关启动观测。"}${p ? " 当前打包状态：" + esc(packagingStatusText(p)) + "。" : ""}${p?.status === "ready" ? " 打包已完成：可在工具栏「测试」视图或聊天框下方的「注入器注入」开关启动并注入 TracePiHooks.dll。" : ""}</div></div><div id="chat"></div>`;
+    <div class="note">${live() ? "Frida 正在运行，可直接让注入助手编写并注入脚本；工具栏的「注入脚本」「打包脚本」「打包会话」可分别查看脚本、勾选要打包的脚本并开启打包。" : c.injections?.scripts?.length ? "已有注入脚本可在工具栏的「注入脚本」查看用途与源码、在「打包脚本」勾选要转换的脚本、在「打包会话」开启打包；需要在 Frida 观测中继续注入测试时，请切换到分析助手并打开聊天框下方的「Frida 注入」开关，或让分析助手在明确要求后调用 frida_observe 启动观测。" : "需要编写并注入 Frida 脚本时，请切换到分析助手并打开聊天框下方的「Frida 注入」开关启动观测，或让分析助手在明确要求后调用 frida_observe 启动观测。"}${p ? " 当前打包状态：" + esc(packagingStatusText(p)) + "。" : ""}${p?.status === "ready" ? " 打包已完成：可在工具栏「测试」视图点击「启动并注入」加载 TracePiHooks.dll，也可以让注入助手自行启动或重载注入器。" : ""}</div></div><div id="chat"></div>`;
 }
 function intro() {
   if (assistantView === "inject") return injectIntro();
@@ -2591,9 +1974,7 @@ function updateLive(result) {
   const liveNow = live() && !!result.dynamic;
   if (liveNow && result.dynamic.samples < c.dynamic.samples) return;
   const prevPkg = c.packaging;
-  const prevInjector = c.injector;
   const pkgChanged = result.packaging !== undefined && JSON.stringify(prevPkg ?? null) !== JSON.stringify(result.packaging);
-  const injectorChanged = result.injector !== undefined && JSON.stringify(prevInjector ?? null) !== JSON.stringify(result.injector);
   const injChanged = result.injections !== undefined && JSON.stringify(c.injections ?? null) !== JSON.stringify(result.injections);
   const changed = liveNow && JSON.stringify(c.dynamic.last) !== JSON.stringify(result.dynamic.last);
   const watchChanged = liveNow && result.watch !== undefined && watchSignature(data.watch) !== watchSignature(result.watch);
@@ -2611,7 +1992,6 @@ function updateLive(result) {
   }
   if (result.packaging !== undefined) c.packaging = result.packaging;
   if (result.injector !== undefined) c.injector = result.injector ?? undefined;
-  if (injectorChanged) syncInjectorCompose();
   if (liveNow && result.phase !== c.phase) {
     c.phase = result.phase;
     const item = data.history.find((h) => h.id === c.id);
@@ -2711,15 +2091,31 @@ function syncStream() {
     void applyLive(result);
   };
 }
+let pendingSyncId = "";
+async function syncState(id, phase) {
+  try {
+    const was = c?.phase;
+    const x = await api("state", { id });
+    if (c?.id !== id) return false;
+    load(x);
+    const next = phase || x.record?.phase;
+    if (next !== was) {
+      if (next === "observing") openPanel("dynamic-card");
+      else if (next === "complete") openPanel("report-card");
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 async function applyLive(result) {
   if (!result || c?.id !== result.id) return;
   if (result.phase !== c.phase) {
-    if (answering || busy) return;
-    const id = c.id;
-    try {
-      const state = await api("state", { id });
-      if (!busy && c?.id === id) load(state);
-    } catch {}
+    if (answering || busy) {
+      pendingSyncId = c.id;
+      return;
+    }
+    await syncState(c.id, result.phase);
     return;
   }
   updateLive(result);
@@ -2734,9 +2130,11 @@ async function pollObservation() {
     if (c?.id !== id || (busy && !answering)) return;
     if (!live() && !packagingBusy()) return;
     if (result.phase !== c.phase) {
-      if (answering) return;
-      const state = await api("state", { id });
-      if (!busy && c?.id === id) load(state);
+      if (answering) {
+        pendingSyncId = id;
+        return;
+      }
+      if (!busy) await syncState(id, result.phase);
     } else updateLive(result);
   } catch {
     if (live() && c.id === id) {
@@ -2849,6 +2247,7 @@ async function ask(q, images = []) {
     if (!frame) frame = requestAnimationFrame(paint);
   };
   paint();
+  let elevateAfter = null;
   try {
     const result = await streamAsk(
       {
@@ -2862,31 +2261,42 @@ async function ask(q, images = []) {
       },
       onStream,
     );
-    chat = result.chat;
-    c.chat = chat;
-    updateLive(result);
-    if (result.watches) c.watches = result.watches;
-    if (result.watch !== undefined) data.watch = result.watch;
-    if (result.autoReview) c.autoReview = result.autoReview;
-    const watchMoved = result.action === "watch";
-    if (result.features || watchMoved) {
-      c.features = result.features ?? c.features;
-      c.calls = result.calls ?? c.calls;
-      if (watchMoved) {
-        const body = $(".inspector-body");
-        const offset = body?.scrollTop || 0;
-        showResult();
-        if (body) body.scrollTop = offset;
-      } else {
-        const panel = $("#result .records");
-        if (panel) panel.outerHTML = records(c, !!model);
+    if (result.elevate) elevateAfter = result.elevate;
+    // 助手工具可能已启动或停止 Frida（阶段变化）：直接同步完整任务状态。
+    if (result.phase && result.phase !== c.phase) {
+      pendingSyncId = "";
+      const id = c.id;
+      const x = await api("state", { id });
+      load(x);
+      if (result.phase === "observing") openPanel("dynamic-card");
+      else if (result.phase === "complete") openPanel("report-card");
+    } else {
+      chat = result.chat;
+      c.chat = chat;
+      updateLive(result);
+      if (result.watches) c.watches = result.watches;
+      if (result.watch !== undefined) data.watch = result.watch;
+      if (result.autoReview) c.autoReview = result.autoReview;
+      const watchMoved = result.action === "watch";
+      if (result.features || watchMoved) {
+        c.features = result.features ?? c.features;
+        c.calls = result.calls ?? c.calls;
+        if (watchMoved) {
+          const body = $(".inspector-body");
+          const offset = body?.scrollTop || 0;
+          showResult();
+          if (body) body.scrollTop = offset;
+        } else {
+          const panel = $("#result .records");
+          if (panel) panel.outerHTML = records(c, !!model);
+        }
       }
+      const target = { static: "sections-card", dynamic: "dynamic-card", report: "report-card", watch: "watch-card" }[result.action];
+      if (target && !narrow.matches) openPanel(target);
+      const entry = data.history.find((item) => item.id === c.id);
+      if (entry) entry.turns = chat.length;
+      history();
     }
-    const target = { static: "sections-card", dynamic: "dynamic-card", report: "report-card", watch: "watch-card" }[result.action];
-    if (target && !narrow.matches) openPanel(target);
-    const entry = data.history.find((item) => item.id === c.id);
-    if (entry) entry.turns = chat.length;
-    history();
   } catch (e) {
     if (msg.stream.thinkingText) msg.thinking = msg.stream.thinkingText;
     msg.a = e.message;
@@ -2903,6 +2313,12 @@ async function ask(q, images = []) {
     showChat();
     $("textarea").focus({ preventScroll: true });
   }
+  if (pendingSyncId) {
+    const syncId = pendingSyncId;
+    pendingSyncId = "";
+    if (c?.id === syncId) await syncState(syncId);
+  }
+  if (elevateAfter && c) await elevateAndResume(elevateAfter.id || c.id, true);
 }
 async function toggleAutoReview(el) {
   const enabled = el.checked;
@@ -2973,7 +2389,6 @@ document.addEventListener("change", (e) => {
   if (e.target.id === "autoReview") toggleAutoReview(e.target);
   if (e.target.id === "thinking-level") setThinking(e.target.value);
   if (e.target.id === "frida-switch") void toggleFrida(e.target);
-  if (e.target.id === "injector-switch") void toggleInjector(e.target);
 });
 document.addEventListener("paste", (e) => {
   if (!e.target.matches?.(".compose textarea")) return;
@@ -2994,16 +2409,6 @@ document.addEventListener("input", (e) => {
     injectorWs.inputs[e.target.dataset.injectorInput] = e.target.value;
     return;
   }
-  if (e.target.matches?.("[data-injcp-input]")) {
-    const { script, btn } = injcpContext();
-    if (script && btn) {
-      injectorWs.panel.drafts[injcpDraftKey(script, btn)] = e.target.value;
-      injectorWs.panel.error = "";
-      updateInjcpInputCount();
-      paintInjcpExec();
-    }
-    return;
-  }
   if (e.target.matches?.(".compose textarea")) assistantDrafts[assistantView] = e.target.value;
 });
 const filterInput = $("#filter");
@@ -3016,14 +2421,6 @@ document.addEventListener("keydown", (e) => {
   if (e.target.matches(".compose textarea") && e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     ask(e.target.value, attachments.slice());
-    return;
-  }
-  if (e.target.matches?.("[data-injcp-input]") && e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
-    const { btn } = injcpContext();
-    if (!btn?.input?.multiline || e.ctrlKey || e.metaKey) {
-      e.preventDefault();
-      runInjcpAction();
-    }
     return;
   }
   if (e.key === "Escape" && compactSidebar.matches) document.body.classList.add("hide");
@@ -3107,29 +2504,34 @@ document.addEventListener("click", async (e) => {
     sendInjectorCmd("action", { action, args: input ? { input } : {} }, "action", { action });
     return;
   }
-  if (a === "injcp-tab") {
-    const script = b.dataset.script || "";
-    const p = injectorWs.panel;
-    if (!script || p.script === script) return;
-    p.script = script;
-    p.button = "";
-    p.error = "";
-    p.pending = "";
-    p.descKey = "";
-    paintInjectorPanels();
-    return;
-  }
-  if (a === "injcp-select") {
-    const button = b.dataset.button || "";
-    const p = injectorWs.panel;
-    if (!button || p.button === button) return;
-    p.button = button;
-    p.error = "";
-    paintInjectorPanels();
-    return;
-  }
-  if (a === "injcp-run") {
-    runInjcpAction();
+  if (a === "injector-open-panel") {
+    if (!c) return;
+    const sid = b.dataset.script || "";
+    let res;
+    try {
+      res = await api("injector-panel-window", { id: c.id, script: sid });
+    } catch (err) {
+      toast(err.message);
+      return;
+    }
+    if (res.opened) {
+      toast("已在控制台窗口中打开注入器控制面板标签页。");
+      return;
+    }
+    const win = window.open("about:blank", "_blank");
+    if (win) {
+      try {
+        win.opener = null;
+      } catch {}
+      win.location.href = res.url;
+    } else {
+      try {
+        await navigator.clipboard.writeText(res.url);
+        toast("浏览器阻止了新窗口，控制面板地址已复制到剪贴板（含访问凭据，请勿外传）。");
+      } catch {
+        toast("浏览器阻止了新窗口，请允许弹窗后重试。");
+      }
+    }
     return;
   }
   if (busy) {
@@ -3217,8 +2619,8 @@ document.addEventListener("click", async (e) => {
     const port = p?.port ?? packagePort;
     assistantDrafts.inject =
       p?.status === "failed"
-        ? `请检查当前任务的 MinHook 打包会话（cases/${c.id}/package）编译错误并修复：\n${String(p.error || "编译失败").slice(0, 600)}\n\n请读取 cases/${c.id}/package/ 下的 hooks.gen.cpp、package.json 与 build.log，修复后运行 node packager.mjs build "cases/${c.id}/package" ${arch} ${port} 重新编译，并说明修改内容。`
-        : `请查看当前任务的 MinHook 打包会话（cases/${c.id}/package），检查 hooks.gen.cpp 的钩子与动作实现并说明或调整；如需修改请直接编辑，然后运行 node packager.mjs build "cases/${c.id}/package" ${arch} ${port} 重新编译。`;
+        ? `请检查当前任务的 MinHook 打包会话（cases/${c.id}/package）编译错误并修复：\n${String(p.error || "编译失败").slice(0, 600)}\n\n请读取 cases/${c.id}/package/ 下的 hooks.gen.cpp、package.json 与 build.log，修复后调用 package_injector 工具（action=build）用当前 hooks.gen.cpp 重新编译并更新打包记录（目标架构 ${arch}、端口 ${port}）；如需让注入器加载新 DLL，可调用 action=reload 重新编译并重载。最后说明修改内容。`
+        : `请查看当前任务的 MinHook 打包会话（cases/${c.id}/package），检查 hooks.gen.cpp 的钩子与动作实现并说明或调整；如需修改请直接编辑，然后调用 package_injector 工具（action=build）重新编译并更新打包记录（目标架构 ${arch}、端口 ${port}）；如需让运行中的注入器加载新 DLL，可调用 action=reload 重新编译并重载。`;
     render();
     openPanel("package-card");
     $("textarea").focus({ preventScroll: true });
@@ -3442,12 +2844,7 @@ document.addEventListener("click", async (e) => {
     }
   } else if (a === "frida-elevate") {
     if (!c) return;
-    const id = c.id;
-    if (modal.open) modal.close();
-    await task("正在请求管理员权限，请在 Windows 提示框中点击「是」…", async () => {
-      const r = await api("elevate");
-      location.href = r.origin + "/?case=" + encodeURIComponent(id) + "&frida=1";
-    });
+    await elevateAndResume(c.id, false);
   } else if (a === "frida-start") {
     if (!c || !["static", "failed", "complete", "ended"].includes(c.phase)) {
       modal.close();
@@ -3522,12 +2919,12 @@ document.addEventListener("click", async (e) => {
     popup(
       "使用 TracePi",
       `<p><strong>1　静态分析（静态研究优先）</strong><br>分析助手工具栏的「静态分析」把右侧面板切换到静态分析视图；点击「新建分析」选择本机 EXE 或 DLL，样本大小不设限制。此阶段只读取文件。点击色块定位区段，展开导入库查看符号；「导出表」列出 DLL/EXE 的导出符号；「资源与同目录文件」列出嵌入资源（以 MZ/PE 头开头的会标记为疑似嵌入 DLL/EXE）、PE 末尾覆盖层，以及同目录的 DLL/EXE/资源文件，并与导入表、运行时模块对照，DLL/EXE 可点「分析」单独打开静态信息。连接模型后，可让 AI 通过 shell 运行 worker.py 的静态研究命令（peinfo/strings/functions/disasm/xrefs：PE/编译信息与 PDB、字符串搜索、函数列表、反汇编与交叉引用），并能以同目录伴随 DLL/EXE 为目标做同样的静态研究。工作流是先完成静态研究形成假设，再用 Frida 调试和验证运行时行为。需要确认目标界面或操作后的界面变化时，AI 可通过 shell 运行 worker.py shot 截取目标进程窗口（PNG 保存到 cases/<任务 ID>/screenshots/）并用 read 查看截图（需支持图片输入的模型）。DLL 不能直接运行，只支持静态分析。</p>
-  <p><strong>2　Frida 注入与注入器注入（调试与验证）</strong><br>聊天框下方的开关随助手页签切换：分析助手中是「Frida 注入」，用于启动和停止 Frida 观测，是静态研究之后的调试验证手段：AI 会先静态定位候选函数、字符串和 API，再注入调试脚本核对。打开后核对程序路径并确认，即在本机直接运行程序并启动 Frida，无沙箱，仅运行可信且获授权的程序；再次关闭会停止观测并生成报告（默认保留程序运行）。若程序清单要求管理员权限（requireAdministrator），打开 Frida 注入开关时会弹出 UAC 请求以管理员身份重新启动 TracePi 并回到当前任务（也可关闭 TracePi 后右键「启动工作台.cmd」以管理员身份运行）。只要没有手动停止且目标程序仍在运行，观测会一直存在：会话意外断开或 TracePi 重启后会自动重新连接到同一进程继续观测。任务不会锁定：生成报告后重新打开「Frida 注入」开关可再次确认运行并在同一任务里继续观察，停止时会按最新记录重新生成报告并更新测试结果。注入助手中的「注入器注入」开关用于把已打包的 TracePiHooks.dll 注入目标进程并进入测试，详见第 6 节。</p>
+  <p><strong>2　Frida 注入与注入器注入（调试与验证）</strong><br>分析助手聊天框下方有「Frida 注入」开关，用于启动和停止 Frida 观测，是静态研究之后的调试验证手段：AI 会先静态定位候选函数、字符串和 API，再注入调试脚本核对。打开后核对程序路径并确认，即在本机直接运行程序并启动 Frida，无沙箱，仅运行可信且获授权的程序；再次关闭会停止观测并生成报告（默认保留程序运行）。用户明确要求启动或停止 Frida 时，分析助手也可通过 frida_observe 工具自行启停观测，无需手动切换开关。若程序清单要求管理员权限（requireAdministrator），打开 Frida 注入开关或由 frida_observe 启动观测时会弹出 UAC 请求以管理员身份重新启动 TracePi 并回到当前任务（frida_observe 提权后会自动继续启动观测；也可关闭 TracePi 后右键「启动工作台.cmd」以管理员身份运行）。只要没有手动停止且目标程序仍在运行，观测会一直存在：会话意外断开或 TracePi 重启后会自动重新连接到同一进程继续观测。任务不会锁定：生成报告后重新打开「Frida 注入」开关可再次确认运行并在同一任务里继续观察，停止时会按最新记录重新生成报告并更新测试结果。注入助手没有底部开关：可在「测试」视图点击「启动并注入」把已打包的 TracePiHooks.dll 注入目标进程并进入测试，也可由注入助手自行启动、停止或重载注入器，详见第 6 节。</p>
   <p><strong>3　Frida 注入与控制面板</strong><br>分析助手工具栏的「Frida 注入」把右侧面板切换到 Frida 注入视图，显示 Frida 动态观测、模块清单与功能观察；「控制面板」显示当前任务的全部已注册控制面板（含已停止的历史面板）。Frida 运行期间注入自动开启：连接模型后，主聊天可以直接编写 Frida 脚本并通过 frida_inject 注入当前进程，脚本用 send() 回传的数据会实时流式显示在该页面，不限制条数或长度。AI 可参照模板 templates/frida-panel.js 编写脚本，注入测试通过后把正在运行的脚本注册为控制面板。「控制面板」视图列出全部已注册的控制面板脚本（标题、状态、用途与可展开的脚本源码），点击条目会在控制台窗口中以标签页打开该控制面板：标签页左侧是菜单（选择操作），中间上方显示所选操作的描述，操作声明了 input 时会显示输入框和「执行」按钮，中间下方显示最近一次操作的返回结果；最右侧上方是最新收到的消息内容，下方是滚动日志（send() 回传，不限制条数或长度）。每个面板右侧有「删除」按钮，确认后可移除不需要或过时的控制面板，脚本记录、源码与已回传事件会保留。模型编写的脚本会在目标进程内执行，请先核对脚本内容；脚本错误不影响观测，观测结束后只能查看脚本与历史日志。注入助手工具栏的「注入脚本」视图会显示每个脚本的用途、状态和源码；只有已注册且带触发按钮的双向控制面板脚本可在「打包脚本」视图中勾选并转为 MinHook，普通探针脚本不会转换。</p>
-  <p><strong>6　两个助手页签与 MinHook 打包</strong><br>标题栏（顶部）是「分析助手」与「注入助手」两个助手页签，点击后切换到对应助手的对话与下方工具栏（分析助手工具栏：静态分析、Frida 注入、控制面板、记录与报告；注入助手工具栏：注入脚本、打包脚本、打包会话、测试），各自保存独立的对话历史：分析助手负责静态研究、Frida 调试验证、功能观察和报告；注入助手负责编写/注入 Frida 脚本、注册控制面板，以及处理 MinHook 打包会话。在注入助手工具栏的「打包脚本」视图中勾选一个或多个双向控制面板脚本（已注册带触发按钮的控制面板；普通脚本列在不可转换的折叠区），再在「打包会话」视图点击「开启打包会话」，点击后会话与对话会自动切到注入助手；注入助手会把选中的控制面板脚本转换为 MinHook 原生钩子与动作源码 hooks.gen.cpp，并编译为 <code>TracePiHooks.dll</code>（需要项目 .venv 中的 ziglang；仅支持 x64 / x86 样本）。外部可通过 WebSocket 的 action 命令触发原控制面板按钮对应的动作，并通过事件接收原日志数据。DLL 内置 WebSocket 服务（默认端口 17654，仅监听 127.0.0.1），加载到目标进程后自动启动，外部客户端可发送 JSON 命令（list/enable/disable/action/events/ping）管理或触发钩子，钩子数据会以 event 消息推送，并支持 events 命令补读最多 512 条环形缓存。打包失败时可点「重新编译」，或点「让注入助手修复」切换到注入助手让它读取源码与编译日志排查。打包会话开始、完成或失败以及重新编译时，都会在「注入助手」对话中显示一条来源为「打包会话」的消息，点击消息下方的「查看打包会话」可跳回「打包会话」视图。打包完成后可切换到注入助手工具栏的「测试」视图，或在聊天框下方打开「注入器注入」开关：注入器会以挂起方式启动目标程序、远程 LoadLibrary 注入 TracePiHooks.dll 后恢复运行；「测试」视图自动连接 ws://127.0.0.1:端口，实时显示钩子（可启用/停用并查看命中次数）、动作（可填写 input 并执行，查看 JSON 返回结果）与事件流。停止注入会调用 TracePiStop 停用钩子与 WebSocket，目标进程默认保留运行。</p>
+  <p><strong>6　两个助手页签与 MinHook 打包</strong><br>标题栏（顶部）是「分析助手」与「注入助手」两个助手页签，点击后切换到对应助手的对话与下方工具栏（分析助手工具栏：静态分析、Frida 注入、控制面板、记录与报告；注入助手工具栏：注入脚本、打包脚本、打包会话、测试），各自保存独立的对话历史：分析助手负责静态研究、Frida 调试验证、功能观察和报告；注入助手负责编写/注入 Frida 脚本、注册控制面板，以及处理 MinHook 打包会话。在注入助手工具栏的「打包脚本」视图中勾选一个或多个双向控制面板脚本（已注册带触发按钮的控制面板；普通脚本列在不可转换的折叠区），再在「打包会话」视图点击「开启打包会话」，点击后会话与对话会自动切到注入助手；注入助手会把选中的控制面板脚本转换为 MinHook 原生钩子与动作源码 hooks.gen.cpp，并编译为 <code>TracePiHooks.dll</code>（需要项目 .venv 中的 ziglang；仅支持 x64 / x86 样本）。外部可通过 WebSocket 的 action 命令触发原控制面板按钮对应的动作，并通过事件接收原日志数据。DLL 内置 WebSocket 服务（默认端口 17654，仅监听 127.0.0.1），加载到目标进程后自动启动，外部客户端可发送 JSON 命令（list/enable/disable/action/events/ping）管理或触发钩子，钩子数据会以 event 消息推送，并支持 events 命令补读最多 512 条环形缓存。打包失败时可点「重新编译」，或点「让注入助手修复」切换到注入助手让它读取源码与编译日志排查。打包会话开始、完成或失败以及重新编译时，都会在「注入助手」对话中显示一条来源为「打包会话」的消息，点击消息下方的「查看打包会话」可跳回「打包会话」视图。打包完成后可切换到注入助手工具栏的「测试」视图并点击「启动并注入」（或由注入助手调用 package_injector 工具）：注入器会以挂起方式启动目标程序、远程 LoadLibrary 注入 TracePiHooks.dll 后恢复运行；「测试」视图自动连接 ws://127.0.0.1:端口，实时显示钩子（可启用/停用并查看命中次数）、动作（可填写 input 并执行，查看 JSON 返回结果）与事件流；视图上方的「控制面板」列表按打包脚本提供「打开控制面板」按钮，点击在控制台窗口的独立标签页中打开注入器控制面板页面（菜单、描述/输入/执行与返回结果、收到的消息与滚动日志，页面直连 DLL WebSocket 并随注入器状态自动连接）。停止注入会调用 TracePiStop 停用钩子与 WebSocket，目标进程默认保留运行。</p>
   <p><strong>4　持续功能观察</strong><br>Frida 观测中，在聊天里说出想研究的功能，例如“我要分析导出 PDF 功能”。工作台立即取新快照作为基线，之后后台持续采样并把相邻快照的模块差异写入功能观察表（时间相关，待验证，不等于函数调用）。说“重点看打印相关的变化”可生成新版筛选规则，“再测一次导出 PDF”归档新一轮，“现在分析打印功能”切换目标，“这项操作完成了”结束当前时段并保留 Frida 会话。周期约 2 秒，与页面是否打开无关。</p>
   <p><strong>5　测试与 DLL、测试页面</strong><br>在右侧面板生成观测报告后，从同一份记录生成测试用例（AI 提案或本地默认），结果分为通过、有差异、证据不足；还可把固定的比较规则编译为托管类库 TracePiChecks.dll 与独立测试程序并打开只读独立测试页，支持模块搜索与“仅看变化”筛选。重新观测并停止后，测试结果会按最新记录自动更新。</p>
-  <p><strong>逆向报告</strong><br>停止观测后保存到项目 cases 目录，可预览或导出 Markdown，报告会附上功能观察、注入采集与测试结果。</p><p>在中间连续提问；标题栏的「分析助手」「注入助手」页签同时切换对话助手与下方工具栏，两个助手各有专属工具：分析助手工具栏包含「静态分析」（区段、导入表、文件信息、导出表、资源与同目录文件、静态研究说明）、「Frida 注入」（动态观测、模块清单与功能观察）、「控制面板」（当前任务的全部控制面板，点击后在控制台窗口的标签页中操作）、「记录与报告」（功能文档与调用记录、测试和报告）；注入助手工具栏包含「注入脚本」（注入脚本列表、用途与源码）、「打包脚本」（勾选要转换的双向控制面板脚本）、「打包会话」（开启打包会话、查看编译结果与下载 DLL）、「测试」（用「注入器注入」启动程序并注入 TracePiHooks.dll，顶部控制面板按打包脚本切换菜单操作、描述/输入/执行与返回结果、收到的消息与滚动日志，下方实时显示钩子、动作与事件）。回复过程中输入框右侧会显示「暂停」按钮，点击后中止当前模型请求并保留已生成的内容。对话回复与思考过程用 Markdown 渲染，思考内容默认折叠可展开；输入框可点击图片按钮或粘贴截图（每条最多 4 张），图片随问题发送给支持图片输入的模型，并保存在任务目录供以后查看。试试“先静态研究入口函数”“搜索字符串并找到引用函数”“查看依赖摘要”“继续验证”“下载报告”；在注入助手页签可让它编写 Frida 脚本、注册控制面板或修复打包错误。模型设置支持 OpenAI 和 Anthropic 接口，分析助手未连接时使用本地规则，注入助手需要连接模型。</p>`,
+  <p><strong>逆向报告</strong><br>停止观测后保存到项目 cases 目录，可预览或导出 Markdown，报告会附上功能观察、注入采集与测试结果。</p><p>在中间连续提问；标题栏的「分析助手」「注入助手」页签同时切换对话助手与下方工具栏，两个助手各有专属工具：分析助手工具栏包含「静态分析」（区段、导入表、文件信息、导出表、资源与同目录文件、静态研究说明）、「Frida 注入」（动态观测、模块清单与功能观察）、「控制面板」（当前任务的全部控制面板，点击后在控制台窗口的标签页中操作）、「记录与报告」（功能文档与调用记录、测试和报告）；注入助手工具栏包含「注入脚本」（注入脚本列表、用途与源码）、「打包脚本」（勾选要转换的双向控制面板脚本）、「打包会话」（开启打包会话、查看编译结果与下载 DLL）、「测试」（点击「启动并注入」启动程序并注入 TracePiHooks.dll，「控制面板」列表里的脚本可在控制台窗口的独立页面中打开注入器控制面板，下方实时显示钩子、动作与事件）。回复过程中输入框右侧会显示「暂停」按钮，点击后中止当前模型请求并保留已生成的内容。对话回复与思考过程用 Markdown 渲染，思考内容默认折叠可展开；输入框可点击图片按钮或粘贴截图（每条最多 4 张），图片随问题发送给支持图片输入的模型，并保存在任务目录供以后查看。尝试“先静态研究入口函数”“搜索字符串并找到引用函数”“查看依赖摘要”“继续验证”“下载报告”“帮我启动 Frida 运行程序”；在注入助手页签可让它编写 Frida 脚本、注册控制面板或修复打包错误。模型设置支持 OpenAI 和 Anthropic 接口，分析助手未连接时使用本地规则，注入助手需要连接模型。</p>`,
     );
 });
 try {
@@ -3536,9 +2933,25 @@ try {
   const wanted = /^[a-f0-9-]{36}$/.test(query.get("case") || "") ? query.get("case") : "";
   const initial = await api("state", wanted ? { id: wanted } : {});
   load(initial, ["observing", "ended"].includes(initial.record?.phase) ? 1 : 0);
-  // 以管理员身份重新启动后回到原任务：清理一次性参数，并直接打开运行确认框，再确认一次即可启动。
-  if (wanted || query.has("frida")) window.history.replaceState(null, "", location.pathname);
-  if (query.get("frida") === "1" && c && ["static", "failed", "complete", "ended"].includes(c.phase)) fridaConfirm();
+  // 以管理员身份重新启动后回到原任务：清理一次性参数。手动提权回到确认框；助手请求的提权自动继续启动 Frida。
+  const resumeObserve = query.get("observe") === "1";
+  if (wanted || query.has("frida") || resumeObserve) window.history.replaceState(null, "", location.pathname);
+  if (resumeObserve && c && ["static", "failed", "complete", "ended"].includes(c.phase)) {
+    const id = c.id,
+      sha = s.sha;
+    await task("正在以管理员身份启动 Frida…", async () => {
+      const x = await api("observe", { id, sha, confirm: true });
+      load(x);
+      openPanel("dynamic-card");
+      toast(
+        x.record.error
+          ? "启动失败，请检查右侧提示。"
+          : x.record.phase === "observing"
+            ? "Frida 已启动，可边操作边提问。"
+            : "程序已退出或观测已断开，可生成报告。",
+      );
+    });
+  } else if (query.get("frida") === "1" && c && ["static", "failed", "complete", "ended"].includes(c.phase)) fridaConfirm();
 } catch (e) {
   $("#main").textContent = "无法载入工作台。" + e.message;
 }

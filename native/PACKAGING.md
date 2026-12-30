@@ -64,7 +64,10 @@ TP_ADD_ACTION("p1_status", "p1", "读取状态", StatusAction);
   512 条的环形缓冲中，可用 `events` 命令补读。不要在高频钩子里无条件回传超大或无限多的数据；
   只回传与分析目标相关的字段。
 - 字符串数据请转为 UTF-8 的 `std::string`；宽字符可用 `tp::ReadWide(ptr, maxChars)` 或
-  `tp::Utf16ToUtf8(ptr, maxChars)`。
+  `tp::Utf16ToUtf8(ptr, maxChars)`。需要按长度限制截断可能含中文的字符串时，必须使用
+  `tp::Utf8Truncate(text, maxBytes)`（按 UTF-8 字符边界截断），不要用 `substr(0, N)` 或
+  `resize(N)` 按字节硬切；运行时序列化时会把非法字节替换为 `\ufffd`，但截断本身仍应保证
+  输出是合法 UTF-8，否则 WebSocket 文本帧会被 Chromium/Electron 拒绝。
 
 ## 动作（外部调度）
 

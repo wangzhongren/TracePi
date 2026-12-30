@@ -112,7 +112,7 @@ test("static research commands are available to the model only through full shel
   // 精简方案：不新增专用工具，模型通过已有的完整 shell（bash/powershell）执行 worker.py 命令。
   assert.deepEqual(
     AGENT_TOOLS.slice().sort(),
-    ["bash", "edit", "find", "frida_inject", "grep", "ls", "powershell", "read", "reverse_evidence", "write"],
+    ["bash", "edit", "find", "frida_inject", "frida_observe", "grep", "ls", "package_injector", "powershell", "read", "reverse_evidence", "write"],
   );
   assert.ok(!AGENT_TOOLS.includes("reverse_static"));
   // 用真实子进程模拟模型通过 shell 调用的方式（带空格的样本路径、UTF-8 JSON 参数）。

@@ -61,6 +61,7 @@ export function promptFor(c, question, mode = "chat", assistant = "analysis") {
       },
       injection: injectionBrief(e.injection),
       packaging: e.packaging,
+      injector: e.injector,
       error: e.error,
     };
     return (

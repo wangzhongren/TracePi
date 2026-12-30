@@ -76,6 +76,9 @@ Json obj(std::initializer_list<std::pair<const char*, Json>> items);
 // 把 UTF-16 字符串安全地转为 UTF-8（最多读取 maxChars 个字符，遇 NUL 停止）。
 std::string Utf16ToUtf8(const wchar_t* text, size_t maxChars = 512);
 std::string ReadWide(const wchar_t* text, size_t maxChars = 512);
+// 按 UTF-8 字符边界截断，返回不超过 maxBytes 字节的合法 UTF-8 字符串。
+// 含中文等宽字符的文本请用它代替 substr(0, N)，避免截出非法 UTF-8 字节。
+std::string Utf8Truncate(const std::string& text, size_t maxBytes);
 
 using ActionHandler = std::function<Json(const Json& args)>;
 

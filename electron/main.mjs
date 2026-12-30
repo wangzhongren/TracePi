@@ -13,7 +13,11 @@ function parseTarget(args = process.argv) {
     if (url.protocol !== "http:" || url.hostname !== "127.0.0.1") return null;
     if (url.pathname === "/") return { kind: "main", url, origin: url.origin };
     if (url.pathname === "/panel-hub") return { kind: "console", url, origin: url.origin };
-    if (/^\/panel\/[a-f0-9-]{36}\/p[0-9]{1,6}$/.test(url.pathname) && url.searchParams.get("key")) {
+    if (
+      (/^\/panel\/[a-f0-9-]{36}\/p[0-9]{1,6}$/.test(url.pathname) ||
+        /^\/injector-panel\/[a-f0-9-]{36}\/p[0-9]{1,6}$/.test(url.pathname)) &&
+      url.searchParams.get("key")
+    ) {
       const hub = new URL("/panel-hub", url.origin);
       hub.searchParams.set("open", url.pathname + url.search);
       return { kind: "console", url: hub, origin: url.origin };
@@ -39,7 +43,7 @@ function allowedInApp(raw) {
     const url = new URL(raw);
     if (url.protocol !== "http:" || url.hostname !== "127.0.0.1") return false;
     if (!mainMode) return url.origin === target.origin;
-    return url.pathname === "/" || url.pathname.startsWith("/test/");
+    return url.pathname === "/" || url.pathname.startsWith("/test/") || url.pathname.startsWith("/injector-panel/");
   } catch {
     return false;
   }

@@ -59,31 +59,83 @@ void AppendUtf8(std::string& out, unsigned int cp) {
   }
 }
 
+// 返回从 i 开始的合法 UTF-8 序列字节数；非法或不完整序列返回 0。
+size_t Utf8ValidSpan(const std::string& s, size_t i) {
+  const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data()) + i;
+  const size_t avail = s.size() - i;
+  const unsigned char c = p[0];
+  if (c < 0x80) return 1;
+  size_t need = 0;
+  if (c >= 0xC2 && c <= 0xDF) need = 2;
+  else if (c >= 0xE0 && c <= 0xEF) need = 3;
+  else if (c >= 0xF0 && c <= 0xF4) need = 4;
+  if (need == 0 || avail < need) return 0;
+  const unsigned char c1 = p[1];
+  if (c == 0xE0) { if (c1 < 0xA0 || c1 > 0xBF) return 0; }
+  else if (c == 0xED) { if (c1 < 0x80 || c1 > 0x9F) return 0; }
+  else if (c == 0xF0) { if (c1 < 0x90 || c1 > 0xBF) return 0; }
+  else if (c == 0xF4) { if (c1 < 0x80 || c1 > 0x8F) return 0; }
+  else if (c1 < 0x80 || c1 > 0xBF) return 0;
+  for (size_t k = 2; k < need; ++k) {
+    if ((p[k] & 0xC0) != 0x80) return 0;
+  }
+  return need;
+}
+
 void DumpString(const std::string& s, std::string& out) {
   out.push_back('"');
-  for (unsigned char c : s) {
-    switch (c) {
-    case '"': out += "\\\""; break;
-    case '\\': out += "\\\\"; break;
-    case '\b': out += "\\b"; break;
-    case '\f': out += "\\f"; break;
-    case '\n': out += "\\n"; break;
-    case '\r': out += "\\r"; break;
-    case '\t': out += "\\t"; break;
-    default:
-      if (c < 0x20) {
-        char buf[8];
-        std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-        out += buf;
-      } else {
-        out.push_back(static_cast<char>(c));
-      }
+  size_t i = 0;
+  while (i < s.size()) {
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c == '"') { out += "\\\""; ++i; continue; }
+    if (c == '\\') { out += "\\\\"; ++i; continue; }
+    if (c == '\b') { out += "\\b"; ++i; continue; }
+    if (c == '\f') { out += "\\f"; ++i; continue; }
+    if (c == '\n') { out += "\\n"; ++i; continue; }
+    if (c == '\r') { out += "\\r"; ++i; continue; }
+    if (c == '\t') { out += "\\t"; ++i; continue; }
+    if (c < 0x20) {
+      char buf[8];
+      std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+      out += buf;
+      ++i;
+      continue;
     }
+    if (c < 0x80) {
+      out.push_back(static_cast<char>(c));
+      ++i;
+      continue;
+    }
+    size_t n = Utf8ValidSpan(s, i);
+    if (n > 0) {
+      out.append(s, i, n);
+      i += n;
+      continue;
+    }
+    // 非法或不完整的 UTF-8 字节不能进入 WebSocket 文本帧（Chromium 会直接断开连接），
+    // 用替换字符转义，并吞掉紧随其后的续字节，避免同一被截断字符产生多个替换符。
+    out += "\\ufffd";
+    ++i;
+    while (i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) ++i;
   }
   out.push_back('"');
 }
 
 } // namespace
+
+std::string Utf8Truncate(const std::string& text, size_t maxBytes) {
+  std::string out;
+  out.reserve(maxBytes < text.size() ? maxBytes : text.size());
+  size_t i = 0;
+  while (i < text.size()) {
+    size_t n = Utf8ValidSpan(text, i);
+    if (n == 0) break;
+    if (out.size() + n > maxBytes) break;
+    out.append(text, i, n);
+    i += n;
+  }
+  return out;
+}
 
 class JsonParser {
 public:

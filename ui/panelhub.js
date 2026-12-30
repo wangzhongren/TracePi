@@ -7,7 +7,7 @@ const tabs = [];
 let activeKey = null;
 let nextKey = 0;
 
-// 只接受同源的 /panel/<任务 ID>/<脚本编号>?key=... 地址。
+// 只接受同源的 /panel/<任务 ID>/<脚本编号>?key=... 或 /injector-panel/<任务 ID>/<脚本编号>?key=... 地址。
 function normalizePanelUrl(raw) {
   if (typeof raw !== "string" || !raw) return null;
   let url;
@@ -17,14 +17,17 @@ function normalizePanelUrl(raw) {
     return null;
   }
   if (url.origin !== location.origin) return null;
-  const match = /^\/panel\/([a-f0-9-]{36})\/(p[0-9]{1,6})$/.exec(url.pathname);
+  const panelMatch = /^\/panel\/([a-f0-9-]{36})\/(p[0-9]{1,6})$/.exec(url.pathname);
+  const injectorMatch = /^\/injector-panel\/([a-f0-9-]{36})\/(p[0-9]{1,6})$/.exec(url.pathname);
+  const match = panelMatch || injectorMatch;
   if (!match || !url.searchParams.get("key")) return null;
+  const kind = injectorMatch ? "injector" : "panel";
   return {
-    id: match[1] + "/" + match[2],
+    id: kind + ":" + match[1] + "/" + match[2],
     caseId: match[1],
     scriptId: match[2],
     relative: url.pathname + url.search,
-    title: "控制面板",
+    title: kind === "injector" ? "注入器控制面板" : "控制面板",
     running: false,
     error: false,
   };

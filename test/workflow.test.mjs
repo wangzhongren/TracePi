@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
-import { Workflow, root, demo, compare, evidence, renderReport, spawnFailure } from "../.pi/extensions/reverse.ts";
+import { Workflow, root, demo, compare, evidence, renderReport, spawnFailure, register } from "../.pi/extensions/reverse.ts";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/compat";
 import { ModelSettings } from "../models.mjs";
 
@@ -136,6 +136,7 @@ print("ok")
   assert.match(explained, /管理员权限（requireAdministrator）/);
   assert.match(explained, /0x2e4/);
   assert.match(explained, /启动工作台\.cmd/);
+  assert.match(explained, /frida_observe/);
   assert.match(spawnFailure(denied, { elevation: null }), /管理员权限/);
   assert.equal(spawnFailure("观测会话已断开。", { elevation: null }), "观测会话已断开。");
   const command = elevateCommand(51234);
@@ -278,6 +279,136 @@ test("real Frida stays active across multiple samples and only manual stop write
   assert.equal(r2.dynamic.mode, "spawn");
 });
 
+test("frida_observe tool starts/stops observation and requests elevation for admin samples", async (t) => {
+  const flow = new Workflow(join(temp, "observe-tool"));
+  t.after(() => flow.disconnect());
+  const c = await flow.analyze(demo);
+  const tools = {};
+  const fakePi = {
+    on() {},
+    setActiveTools() {},
+    registerTool(def) {
+      tools[def.name] = def;
+    },
+    registerCommand() {},
+  };
+  const requests = [];
+  register(fakePi, flow, () => flow.current, undefined, {
+    isElevated: () => false,
+    requestElevation: (request) => requests.push(request),
+  });
+  const tool = tools.frida_observe;
+  assert.ok(tool, "应注册 frida_observe 工具");
+  const call = async (params) => JSON.parse((await tool.execute("call", params)).content[0].text);
+
+  const unconfirmed = await call({ action: "start" });
+  assert.equal(unconfirmed.ok, false);
+  assert.equal(unconfirmed.needConfirm, true);
+  assert.equal(flow.current.phase, "static");
+
+  // 非提权状态下，要求管理员权限的样本不直接 spawn，而是安排提权重启并自动继续启动观测
+  c.sample.elevation = "requireAdministrator";
+  const need = await call({ action: "start", confirm: true });
+  assert.equal(need.ok, false);
+  assert.equal(need.needElevation, true);
+  assert.match(need.message, /UAC/);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].id, c.id);
+  assert.equal(flow.current.phase, "static");
+  c.sample.elevation = null;
+
+  const started = await call({ action: "start", confirm: true });
+  assert.equal(started.ok, true, started.error);
+  assert.equal(started.phase, "observing");
+  assert.ok(started.pid > 0);
+  assert.ok(started.samples >= 0);
+  const again = await call({ action: "start", confirm: true });
+  assert.equal(again.ok, true);
+  assert.equal(again.alreadyObserving, true);
+  const stopped = await call({ action: "stop", confirm: true, closeTarget: true });
+  assert.equal(stopped.ok, true, stopped.error);
+  assert.equal(stopped.phase, "complete");
+  assert.equal(stopped.closedTarget, true);
+  assert.equal(stopped.report, true);
+  assert.equal(stopped.status, "terminated");
+  assert.throws(() => process.kill(started.pid, 0), { code: "ESRCH" });
+});
+
+test("frida_observe elevation request reaches the page through the ask result", async (t) => {
+  const { origin, server, pi, flow } = await start({ dir: join(temp, "elev-ask") });
+  t.after(() => {
+    server.close();
+    pi.session.dispose();
+  });
+  const html = await (await fetch(origin)).text();
+  const token = html.match(/name="local" content="([^"]+)"/)[1];
+  const headers = { "Content-Type": "application/json", Origin: origin, "X-TracePi": token };
+  const post = async (op, fields = {}) => {
+    const r = await fetch(origin + "/api", { method: "POST", headers, body: JSON.stringify({ op, ...fields }) });
+    const result = await r.json();
+    assert.ok(r.ok, result.error);
+    return result;
+  };
+  const initial = await post("state");
+  if (initial.elevated !== false) return t.skip("需要非管理员环境验证提权请求");
+  const model = pi.models.find((n) => n.startsWith("openai/"));
+  assert.ok(model);
+  await post("settings", { config: { active: model } });
+  const { record: c } = await post("demo");
+  flow.current.sample.elevation = "requireAdministrator";
+  t.after(() => {
+    if (flow.current) flow.current.sample.elevation = null;
+  });
+  let turns = 0;
+  pi.session.modelRuntime.streamSimple = (m, context) => {
+    const stream = createAssistantMessageEventStream();
+    turns++;
+    const tool = turns === 1;
+    const message = {
+      role: "assistant",
+      api: m.api,
+      provider: m.provider,
+      model: m.id,
+      timestamp: Date.now(),
+      stopReason: tool ? "toolUse" : "stop",
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      content: tool
+        ? [{ type: "toolCall", id: "observe_elevate", name: "frida_observe", arguments: { action: "start", confirm: true } }]
+        : [{ type: "text", text: "已请求管理员权限，请在 UAC 弹窗中点击「是」。" }],
+    };
+    stream.push({ type: "start", partial: message });
+    stream.push({ type: "done", reason: message.stopReason, message });
+    stream.end();
+    return stream;
+  };
+  const reply = await post("ask", { id: c.id, question: "帮我启动 Frida 运行程序", model, assistant: "analysis" });
+  assert.equal(reply.elevate?.id, c.id);
+  assert.match(reply.answer, /管理员权限/);
+  assert.equal(flow.current.phase, "static");
+});
+
+test("observe and finish notify live subscribers of phase changes", async (t) => {
+  const flow = new Workflow(join(temp, "notify"));
+  t.after(() => flow.disconnect());
+  const c = await flow.analyze(demo);
+  const phases = [];
+  const off = flow.subscribe((x) => phases.push(x.phase));
+  const started = await flow.observe(c.id, c.sample.sha);
+  assert.equal(started.phase, "observing", started.error);
+  assert.equal(phases.at(-1), "observing");
+  const done = await flow.finish(c.id, true);
+  assert.equal(done.phase, "complete", done.error);
+  assert.equal(phases.at(-1), "complete");
+  off();
+});
+
 test("observation reattaches after session loss and service restart until manually stopped", async (t) => {
   const dir = join(temp, "reattach");
   const flow = new Workflow(dir);
@@ -386,7 +517,7 @@ test("real Pi session, skill expansion and tool round trip with an offline model
   try {
     assert.deepEqual(
       pi.session.getActiveToolNames().slice().sort(),
-      ["bash", "edit", "find", "frida_inject", "grep", "ls", "powershell", "read", "reverse_evidence", "write"],
+      ["bash", "edit", "find", "frida_inject", "frida_observe", "grep", "ls", "package_injector", "powershell", "read", "reverse_evidence", "write"],
     );
     const model = pi.models.find((n) => n.startsWith("openai/"));
     assert.ok(model);

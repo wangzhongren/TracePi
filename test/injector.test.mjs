@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { createServer } from "node:net";
-import { root, Workflow } from "../.pi/extensions/reverse.ts";
+import { root, Workflow, register } from "../.pi/extensions/reverse.ts";
 import { compilePackage, findZig } from "../packager.mjs";
 import { compileInjector } from "../injector.mjs";
 import { ModelSettings } from "../models.mjs";
@@ -16,6 +16,21 @@ process.env.PI_CODING_AGENT_DIR = join(temp, "pi");
 const { start } = await import("../start.mjs");
 
 const exampleSource = readFileSync(join(root, "native", "example_hooks.cpp"), "utf8");
+const utf8Source =
+  exampleSource +
+  `
+// 回归：模拟按字节硬切中文字符串、以及字符串中混入孤立 UTF-8 首字节的情况。
+static tp::Json P1Utf8Action(const tp::Json& /*args*/) {
+  const std::string name = "\\xE8\\xAE\\xA4\\xE7\\x9F\\xA5";  // 认知
+  const std::string bad = name.substr(0, 4);              // 认 + 知的首字节 0xE7，非法 UTF-8
+  tp::Json out = tp::Json::object();
+  out.set("truncated", tp::Utf8Truncate(name, 4));        // 只保留完整字符「认」
+  out.set("bad", bad);
+  tp::EmitEvent("p1", tp::obj({{"kind", std::string("utf8-regression")}, {"bad", bad}}));
+  return out;
+}
+TP_ADD_ACTION("p1_utf8", "p1", "UTF-8 截断测试", P1Utf8Action);
+`;
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
 function freePort() {
@@ -79,7 +94,7 @@ function seedCase(flow, opts) {
     phase: "ended",
     sample: opts.sample,
     chat: [],
-    injections: { scripts: [], events: [] },
+    injections: { scripts: [], events: [], ...(opts.injections || {}) },
     ...(opts.packaging === null
       ? {}
       : {
@@ -174,7 +189,7 @@ async function runInjection(t, arch) {
   const exe = compileTarget(arch);
   const port = await freePort();
   const pkgDir = join(temp, "pkg-" + arch + "-" + randomUUID().slice(0, 8));
-  const built = compilePackage({ dir: pkgDir, arch, source: exampleSource, port });
+  const built = compilePackage({ dir: pkgDir, arch, source: utf8Source, port });
   assert.equal(built.ok, true, built.error || built.log);
   const flow = new Workflow(join(temp, "cases-" + arch + "-" + randomUUID().slice(0, 8)));
   const { id, dir } = seedCase(flow, { sample: makeSample(arch, exe), dllPath: built.dllPath, port });
@@ -226,6 +241,18 @@ async function runInjection(t, arch) {
   assert.equal(action.result.pid, started.injector.pid);
   assert.equal(action.result.ok, true);
 
+  sock.ws.send(JSON.stringify({ id: "utf8-1", cmd: "action", action: "p1_utf8", args: {} }));
+  const utf8 = await sock.waitFor((m) => m.type === "reply" && m.id === "utf8-1", 6000, "utf8 reply");
+  assert.equal(utf8.ok, true, utf8.error);
+  assert.equal(utf8.result.truncated, "认");
+  assert.equal(utf8.result.bad, "认\uFFFD");
+  sock.ws.send(JSON.stringify({ id: "ev-utf8", cmd: "events", since: 0, limit: 512 }));
+  const evReply = await sock.waitFor((m) => m.type === "reply" && m.id === "ev-utf8", 6000, "utf8 events reply");
+  assert.equal(evReply.ok, true, evReply.error);
+  const utf8Event = evReply.result.events.find((ev) => ev.data && ev.data.kind === "utf8-regression");
+  assert.ok(utf8Event, "应能通过 events 回读含中文的 UTF-8 事件");
+  assert.equal(utf8Event.data.bad, "认\uFFFD");
+
   const event = await sock.waitFor((m) => m.type === "event" && m.hook === "p1_sleep" && m.phase === "enter", 6000, "Sleep enter 事件");
   assert.equal(event.script, "p1");
   assert.equal(typeof event.data.ms, "number");
@@ -255,6 +282,93 @@ async function runInjection(t, arch) {
   const again = await flow.stopInjector(id);
   assert.equal(again.injector.status, "stopped");
 }
+
+test("package_injector tool: build, start, reload (kills old target) and stop", { timeout: 120000 }, async (t) => {
+  const flow = new Workflow(join(temp, "tool-" + randomUUID().slice(0, 8)));
+  const exe = compileTarget("x64");
+  const port = await freePort();
+  const { id, dir } = seedCase(flow, {
+    sample: makeSample("x64", exe),
+    port,
+    packaging: { arch: "x64", port, scripts: ["p1"], sourceFile: "hooks.gen.cpp" },
+  });
+  writeFileSync(join(dir, "package", "hooks.gen.cpp"), utf8Source);
+  const tools = {};
+  const fakePi = {
+    on() {},
+    setActiveTools() {},
+    registerTool(def) {
+      tools[def.name] = def;
+    },
+    registerCommand() {},
+  };
+  register(fakePi, flow, () => flow.read(id));
+  const tool = tools.package_injector;
+  assert.ok(tool, "应注册 package_injector 工具");
+  const call = async (action) => {
+    const res = await tool.execute("tool-call-" + action, { action });
+    return JSON.parse(res.content[0].text);
+  };
+  let pid1 = 0,
+    pid2 = 0;
+  t.after(async () => {
+    for (const pid of [pid1, pid2]) {
+      if (!pid) continue;
+      try {
+        process.kill(pid);
+      } catch {}
+    }
+    await flow.stopInjector(id).catch(() => {});
+  });
+  const built = await call("build");
+  assert.equal(built.ok, true, built.error || built.packaging?.error);
+  assert.equal(built.packaging.status, "ready");
+  assert.ok(existsSync(join(dir, "package", "TracePiHooks.dll")));
+  const started = await call("start");
+  assert.equal(started.ok, true, started.error);
+  assert.equal(started.injector.status, "running");
+  pid1 = started.injector.pid;
+  assert.ok(pid1 > 0);
+  const refused = await call("build");
+  assert.equal(refused.ok, false, "注入器运行中 build 应拒绝覆盖正在使用的 DLL");
+  assert.match(refused.error, /reload/);
+  writeFileSync(join(dir, "package", "hooks.gen.cpp"), utf8Source.replace("读取状态", "读取状态 v2"));
+  const reloaded = await call("reload");
+  assert.equal(reloaded.ok, true, reloaded.error);
+  assert.equal(reloaded.injector.status, "running");
+  assert.equal(reloaded.packaging.status, "ready");
+  assert.equal(reloaded.closedTarget?.killed, true);
+  pid2 = reloaded.injector.pid;
+  assert.ok(pid2 > 0 && pid2 !== pid1);
+  await sleep(300);
+  let oldAlive = false;
+  try {
+    process.kill(pid1, 0);
+    oldAlive = true;
+  } catch {}
+  assert.equal(oldAlive, false, "reload 应结束旧目标进程");
+  const sock = await connectWs("ws://127.0.0.1:" + port);
+  t.after(() => {
+    try {
+      sock.ws.close();
+    } catch {}
+  });
+  const hello = await sock.waitFor((m) => m.type === "hello", 6000, "hello");
+  assert.equal(hello.pid, pid2);
+  assert.equal(hello.actions.find((a) => a.id === "p1_status")?.label, "读取状态 v2");
+  const stopped = await call("stop");
+  assert.equal(stopped.ok, true);
+  assert.equal(stopped.injector.status, "stopped");
+  const startRefused = await call("start");
+  assert.equal(startRefused.ok, false, "停止后旧目标进程仍存活时 start 应提示使用 reload");
+  assert.match(startRefused.error, /reload|仍在运行/);
+  let targetAlive = false;
+  try {
+    process.kill(pid2, 0);
+    targetAlive = true;
+  } catch {}
+  assert.equal(targetAlive, true, "stop 应保留目标进程运行");
+});
 
 test("injector: builds for x64/x86, injects TracePiHooks.dll and exposes hooks, actions and events", { timeout: 180000 }, async (t) => {
   await t.test("x64 注入、测试与停止", async (t) => {
@@ -287,8 +401,40 @@ test("injector: builds for x64/x86, injects TracePiHooks.dll and exposes hooks, 
     const port = await freePort();
     const built = compilePackage({ dir: join(temp, "api-pkg-" + randomUUID().slice(0, 8)), arch: "x64", source: exampleSource, port });
     assert.equal(built.ok, true, built.error || built.log);
-    const { id } = seedCase(flow, { sample: makeSample("x64", exe), dllPath: built.dllPath, port });
-    const instance = await start({ dir, sampleInterval: 0 });
+    const { id } = seedCase(flow, {
+      sample: makeSample("x64", exe),
+      dllPath: built.dllPath,
+      port,
+      injections: {
+        scripts: [
+          {
+            id: "p1",
+            purpose: "注入器控制面板测试脚本",
+            source: "// p1 source",
+            injectedAt: new Date().toISOString(),
+            sample: 1,
+            panel: {
+              title: "测试控制面板",
+              description: "用于验证独立注入器控制面板页面。",
+              registeredAt: new Date().toISOString(),
+              buttons: [
+                { id: "status", label: "读取状态", description: "读取目标进程状态" },
+                { id: "echo", label: "回显输入", input: { label: "内容", default: "hi", required: true } },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    const opened = [];
+    const instance = await start({
+      dir,
+      sampleInterval: 0,
+      openPanelWindow: (url) => {
+        opened.push(url);
+        return { opened: true, mode: "test" };
+      },
+    });
     t.after(async () => {
       try {
         await instance.flow.stopInjector(id);
@@ -315,6 +461,35 @@ test("injector: builds for x64/x86, injects TracePiHooks.dll and exposes hooks, 
         process.kill(started.record.injector.pid);
       } catch {}
     });
+    const panelPage = await send("injector-panel-page", { id, script: "p1" });
+    assert.match(panelPage.url, new RegExp("/injector-panel/" + id + "/p1\\?key=[0-9a-f-]{36}$"));
+    const pageRes = await fetch(panelPage.url);
+    assert.equal(pageRes.status, 200);
+    const pageHtml = await pageRes.text();
+    assert.match(pageHtml, /injpanel\.js/);
+    assert.match(pageRes.headers.get("content-security-policy") || "", /connect-src 'self' ws:\/\/127\.0\.0\.1:\*/);
+    const dataRes = await fetch(instance.origin + "/injector-panel-data/" + id + "/p1?key=" + panelPage.key);
+    assert.equal(dataRes.status, 200);
+    const payload = await dataRes.json();
+    assert.equal(payload.script.id, "p1");
+    assert.equal(payload.script.panel.title, "测试控制面板");
+    assert.equal(payload.script.panel.buttons.length, 2);
+    assert.equal(payload.packaging.port, port);
+    assert.equal(payload.injector.status, "running");
+    assert.equal(payload.injector.pid, started.record.injector.pid);
+    assert.equal((await fetch(instance.origin + "/injector-panel-data/" + id + "/p1?key=bad")).status, 403);
+    assert.equal((await fetch(instance.origin + "/injector-panel/" + id + "/p1")).status, 403);
+    const panelWindow = await send("injector-panel-window", { id, script: "p1" });
+    assert.equal(panelWindow.opened, true);
+    assert.equal(opened.length, 1);
+    assert.match(opened[0], new RegExp("/injector-panel/" + id + "/p1\\?key="));
+    assert.match(panelWindow.url, new RegExp("/injector-panel/" + id + "/p1\\?key="));
+    const missingPanel = await fetch(instance.origin + "/api", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ op: "injector-panel-page", id, script: "p9" }),
+    });
+    assert.equal(missingPanel.status, 400);
     const stopped = await send("injector-stop", { id });
     assert.equal(stopped.record.injector.status, "stopped");
   });

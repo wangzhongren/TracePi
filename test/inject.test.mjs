@@ -581,7 +581,7 @@ test(
     try {
       // 模型可用的工具：任务证据、Frida 注入、文件读写与 shell 命令执行
       assert.deepEqual(pi.session.getActiveToolNames().slice().sort(), [...AGENT_TOOLS].sort());
-      for (const name of ["bash", "powershell", "read", "write", "edit", "grep", "find", "ls", "frida_inject", "reverse_evidence"])
+      for (const name of ["bash", "powershell", "read", "write", "edit", "grep", "find", "ls", "frida_inject", "frida_observe", "package_injector", "reverse_evidence"])
         assert.ok(AGENT_TOOLS.includes(name), name);
       const c = await flow.analyze(demo);
       // 静态阶段：证据不提供注入能力
