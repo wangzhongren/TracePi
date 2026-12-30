@@ -1,10 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync, renameSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { resolve, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   activeWatch,
@@ -47,6 +47,7 @@ import {
 import { buildDll, runRunner, sameEngineResults, mergeDllResults, dllCandidates, findCompiler } from "../../dllgen.ts";
 import { buildPackagingPrompt, extractHooksSource } from "../../packaging.mjs";
 import { compilePackage, PACKAGE_TARGETS } from "../../packager.mjs";
+import { compileInjector } from "../../injector.mjs";
 
 export const root = fileURLToPath(new URL("../../", import.meta.url));
 export const demo = join(root, "demo", "TraceSample.exe");
@@ -214,6 +215,18 @@ export type PackageSession = {
   logs: PackageLog[];
 };
 type PackageAgent = { ask: (record: Case, prompt: string) => Promise<string>; model: string };
+export type InjectorStatus = "starting" | "running" | "stopping" | "stopped" | "failed" | "exited";
+export type InjectorSession = {
+  status: InjectorStatus;
+  updatedAt: string;
+  startedAt?: string;
+  pid?: number;
+  base?: string;
+  arch?: string;
+  port?: number;
+  dllFile?: string;
+  error?: string;
+};
 const MAX_PACKAGE_SCRIPTS = 12;
 const MAX_PACKAGE_SOURCE_CHARS = 120000;
 const MAX_PACKAGE_ATTEMPTS = 3;
@@ -313,6 +326,7 @@ type Case = {
   dll?: DllInfo;
   injections?: Injections;
   packaging?: PackageSession;
+  injector?: InjectorSession;
   // 之前观测会话累计的采样数；重新开始观测时新会话的采样编号从这里继续。
   sampleBase?: number;
   // 观测重连前累计的运行时长（毫秒），重连后新的 worker 计时从这里继续。
@@ -979,6 +993,7 @@ export class Workflow {
   private lastInject?: WireInject;
   private deferredEvents: { caseId: string; event: InjectionEvent }[] = [];
   private packagingJobs = new Set<string>();
+  private injectorJobs = new Map<string, { child: ChildProcess; stopping: boolean }>();
   private listeners = new Set<(c: Case) => void>();
   private saveTimer?: NodeJS.Timeout;
   get pending() {
@@ -1076,6 +1091,18 @@ export class Workflow {
         status: "failed",
         stage: "已中断",
         error: "服务重启或任务重新读取时打包会话已中断，可重新开启打包会话或点击「重新编译」。",
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    if (
+      record.injector &&
+      ["starting", "running", "stopping"].includes(record.injector.status) &&
+      !this.injectorJobs.has(id)
+    ) {
+      record.injector = {
+        ...record.injector,
+        status: "stopped",
+        error: "服务重启或任务重新读取时注入器会话已结束，需要重新使用「注入器注入」。",
         updatedAt: new Date().toISOString(),
       };
     }
@@ -1515,6 +1542,29 @@ export class Workflow {
     this.notify(next);
     return { ok: true, id: sid, panel, scripts: this.scriptList(next) };
   }
+  // 删除控制面板：只移除脚本上的面板注册，保留脚本记录、源码与已回传的事件，用于清理不需要或过时的面板。
+  async removePanel(id: string, scriptId: string) {
+    if (this.busy) throw Error("工作台正忙，请稍后再试。");
+    const c = this.read(id);
+    const sid = String(scriptId ?? "").trim();
+    const entry = (c.injections?.scripts ?? []).find((s) => s.id === sid);
+    if (!entry?.panel) throw Error("没有找到控制面板 " + (sid || "（未指定脚本）") + "。");
+    const injections: Injections = {
+      ...c.injections!,
+      scripts: c.injections!.scripts.map((s) => {
+        if (s.id !== sid) return s;
+        const { panel: _panel, ...rest } = s;
+        return rest;
+      }),
+    };
+    const next: Case = { ...c, injections };
+    this.save(next);
+    if (this.current?.id === id) {
+      this.current = next;
+      this.notify(next);
+    }
+    return next;
+  }
   // 执行控制面板操作（可选文本输入）：通过 worker 把动作消息 post 给脚本，处理结果作为日志事件流式回传。
   async triggerScript(id: string, scriptId: string, action: string, input?: unknown) {
     if (this.busy) throw Error("工作台正忙，请稍后再试。");
@@ -1611,7 +1661,7 @@ export class Workflow {
     return next;
   }
   private appendPackageChat(id: string, pkgId: string, text: string) {
-    this.updateRecord(id, (c) => {
+    return this.updateRecord(id, (c) => {
       if (!c.packaging || c.packaging.id !== pkgId) return c;
       return {
         ...c,
@@ -1741,6 +1791,11 @@ export class Workflow {
     try {
       next = this.updateRecord(id, (cur) => ({ ...cur, packaging }));
       this.writePackageManifest(next);
+      next = this.appendPackageChat(
+        id,
+        packaging.id,
+        "打包会话已开始：将脚本 " + ids.join("、") + " 转换为 MinHook 原生钩子并编译 TracePiHooks.dll（WebSocket 端口 " + port + "）。注入助手正在转换脚本，进度实时显示在「打包会话」视图与注入助手对话中。",
+      );
     } catch (err) {
       this.packagingJobs.delete(id);
       throw err;
@@ -1752,6 +1807,7 @@ export class Workflow {
         const message = (err instanceof Error ? err.message : String(err)).slice(0, 1500);
         try {
           this.packageUpdate(id, packaging.id, (p) => this.appendPackageLog(p, "打包失败：" + message, { status: "failed", stage: "失败", error: message }));
+          this.appendPackageChat(id, packaging.id, "打包会话失败：" + message.slice(0, 500));
         } catch {}
       })
       .finally(() => this.packagingJobs.delete(id));
@@ -1908,6 +1964,11 @@ export class Workflow {
           error: undefined,
         }),
       );
+      next = this.appendPackageChat(
+        id,
+        p.id,
+        "打包会话重新编译成功：TracePiHooks.dll（" + result.dllBytes + " 字节），WebSocket 端口 " + p.port + "。",
+      );
     } else {
       const errorText = String(result.error || result.log || "编译失败").slice(0, 1500);
       next = this.packageUpdate(id, p.id, (cur) =>
@@ -1918,9 +1979,216 @@ export class Workflow {
           buildLog: String(result.log || "").slice(-8000),
         }),
       );
+      next = this.appendPackageChat(id, p.id, "打包会话重新编译失败：" + errorText.split("\n")[0].slice(0, 400));
     }
     void base;
     return { record: next, packaging: next.packaging! };
+  }
+
+  // ---------- 注入器注入：用 TracePiInjector 启动目标程序并注入 TracePiHooks.dll，供「测试」视图验证 ----------
+  private finishInjector(
+    id: string,
+    job: { child: ChildProcess; stopping: boolean },
+    status: "stopped" | "exited" | "failed",
+    error?: string,
+  ) {
+    if (this.injectorJobs.get(id) !== job) return;
+    try {
+      const cur = this.current?.id === id ? this.current : this.read(id);
+      if (cur.injector) {
+        this.updateRecord(id, (c) => ({
+          ...c,
+          injector: {
+            ...c.injector!,
+            status,
+            ...(error !== undefined ? { error } : {}),
+            updatedAt: new Date().toISOString(),
+          },
+        }));
+      }
+    } catch {}
+    this.injectorJobs.delete(id);
+  }
+
+  async startInjector(id: string): Promise<{ record: Case; injector: InjectorSession }> {
+    if (this.injectorJobs.has(id)) throw Error("当前任务的注入器会话正在运行或正在停止，请先停止再重试。");
+    const c = this.read(id);
+    if (c.injector && ["starting", "running", "stopping"].includes(c.injector.status))
+      throw Error("当前任务的注入器会话正在运行，请先停止再重试。");
+    const p = c.packaging;
+    if (!p || p.status !== "ready" || !p.dllFile)
+      throw Error("请先在「打包会话」中完成打包并生成 TracePiHooks.dll，再使用注入器注入。");
+    if (c.sample.kind === "dll") throw Error("DLL 样本不能直接运行；请在加载它的 EXE 任务中使用注入器。");
+    const arch = c.sample.arch;
+    if (!(PACKAGE_TARGETS as Record<string, string>)[arch])
+      throw Error("注入器仅支持 x64 与 x86 样本；当前样本为 " + (arch || "未知") + "。");
+    const target = c.sample.path;
+    const dllPath = join(this.dir, id, p.dir, p.dllFile);
+    if (!existsSync(target)) throw Error("目标程序不存在：" + target);
+    if (!existsSync(dllPath)) throw Error("找不到 TracePiHooks.dll，请重新开启打包会话或重新编译。");
+    const built = compileInjector(arch);
+    if (!built.ok) throw Error(built.error);
+    const at = new Date().toISOString();
+    const port = p.port;
+    this.updateRecord(id, (cur) => ({
+      ...cur,
+      injector: { status: "starting", startedAt: at, updatedAt: at, arch, port, dllFile: p.dllFile },
+    }));
+    const child = spawn(built.exePath, [target, dllPath, String(port)], {
+      cwd: dirname(target),
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const job = { child, stopping: false };
+    this.injectorJobs.set(id, job);
+    let stderr = "";
+    const ready = await new Promise<{ pid: number; base: string }>((resolveReady, rejectReady) => {
+      let settled = false;
+      let buffer = "";
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          child.kill();
+        } catch {}
+        rejectReady(Error("注入器启动超时：目标程序或 TracePiHooks.dll 没有在 20 秒内完成注入。"));
+      }, 20000);
+      const settle = (err?: Error, value?: { pid: number; base: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) rejectReady(err);
+        else resolveReady(value!);
+      };
+      child.stderr?.on("data", (chunk) => {
+        stderr = (stderr + String(chunk)).slice(-2000);
+      });
+      child.stdout?.on("data", (chunk) => {
+        buffer += String(chunk);
+        let index: number;
+        while ((index = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, index).trim();
+          buffer = buffer.slice(index + 1);
+          if (!line) continue;
+          let msg: any;
+          try {
+            msg = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (msg?.event === "injected" && !settled) {
+            settle(undefined, { pid: Number(msg.pid) || child.pid || 0, base: String(msg.base || "") });
+          } else if (msg?.event === "error" && !settled) {
+            settle(Error(String(msg.error || "注入器启动失败")));
+          } else if (msg?.event === "stopped") {
+            this.finishInjector(id, job, "stopped");
+          } else if (msg?.event === "exited") {
+            this.finishInjector(id, job, "exited", "目标进程已退出。");
+          } else if (msg?.event === "quit") {
+            this.finishInjector(id, job, "stopped");
+          } else if (msg?.event === "error" && settled) {
+            this.finishInjector(id, job, "failed", String(msg.error || "注入器运行失败"));
+          }
+        }
+      });
+      child.once("error", (err) => settle(Error("无法启动注入器：" + err.message)));
+      child.once("exit", (code) => {
+        if (!settled) {
+          const detail = stderr.trim().split("\n").slice(-3).join(" ").slice(0, 500);
+          settle(Error("注入器启动失败" + (detail ? "：" + detail : code !== null ? "（退出码 " + code + "）" : "")));
+        } else {
+          this.finishInjector(
+            id,
+            job,
+            job.stopping ? "stopped" : "exited",
+            job.stopping ? undefined : "注入器进程已退出。",
+          );
+        }
+      });
+    }).catch((err: unknown) => {
+      this.injectorJobs.delete(id);
+      try {
+        child.kill();
+      } catch {}
+      const message = err instanceof Error ? err.message : String(err);
+      try {
+        this.updateRecord(id, (cur) => ({
+          ...cur,
+          injector: {
+            status: "failed",
+            startedAt: at,
+            updatedAt: new Date().toISOString(),
+            arch,
+            port,
+            dllFile: p.dllFile,
+            error: message,
+          },
+        }));
+      } catch {}
+      throw Error(message);
+    });
+    const next = this.updateRecord(id, (cur) => ({
+      ...cur,
+      injector: {
+        status: "running",
+        startedAt: at,
+        updatedAt: new Date().toISOString(),
+        arch,
+        port,
+        dllFile: p.dllFile,
+        pid: ready.pid,
+        base: ready.base,
+      },
+    }));
+    return { record: next, injector: next.injector! };
+  }
+
+  async stopInjector(id: string): Promise<{ record: Case; injector?: InjectorSession }> {
+    const c = this.read(id);
+    const job = this.injectorJobs.get(id);
+    if (!job) {
+      if (c.injector && ["starting", "running", "stopping"].includes(c.injector.status)) {
+        const next = this.updateRecord(id, (cur) => ({
+          ...cur,
+          injector: cur.injector ? { ...cur.injector, status: "stopped", updatedAt: new Date().toISOString() } : cur.injector,
+        }));
+        return { record: next, injector: next.injector };
+      }
+      return { record: c, injector: c.injector };
+    }
+    job.stopping = true;
+    this.updateRecord(id, (cur) => ({
+      ...cur,
+      injector: cur.injector ? { ...cur.injector, status: "stopping", updatedAt: new Date().toISOString() } : cur.injector,
+    }));
+    await new Promise<void>((resolveStop) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolveStop();
+      };
+      const timer = setTimeout(() => {
+        try {
+          job.child.kill();
+        } catch {}
+        finish();
+      }, 12000);
+      job.child.once("exit", finish);
+      try {
+        job.child.stdin?.write("stop\n");
+      } catch {
+        try {
+          job.child.kill();
+        } catch {}
+        finish();
+      }
+      if (job.child.exitCode !== null || job.child.killed) finish();
+    });
+    if (this.injectorJobs.get(id) === job) this.finishInjector(id, job, "stopped");
+    const record = this.read(id);
+    return { record, injector: record.injector };
   }
 
   applyWatchRule(
@@ -2665,7 +2933,7 @@ export class Workflow {
       next.report = renderReport(next);
       const match = compare(next);
       const note = match
-        ? `Frida 观测已结束。列出的 ${next.sample.imports.length} 个导入库中，${match.matched.length} 个在运行时出现。报告已生成，可随时重新打开「Frida」开关继续观测。`
+        ? `Frida 观测已结束。列出的 ${next.sample.imports.length} 个导入库中，${match.matched.length} 个在运行时出现。报告已生成，可随时重新打开「Frida 注入」开关继续观测。`
         : "本次动态验证未完成。已生成部分报告，可以查看原因或重新验证。";
       next.chat = [
         ...(c.chat ?? []),
@@ -2727,7 +2995,7 @@ export function injectionEvidence(c: Case) {
       note:
         "Frida 会话正在运行，注入已自动开启：主聊天可以编写 Frida JavaScript 程序并通过 frida_inject 注入当前进程，动态获取函数调用、入参、返回值等数据。" +
         "脚本在目标进程内运行，用 send(数据) 回传；注入后立即返回脚本编号，事件实时流式推送到工作台并保存在当前任务，保存不设条数或长度上限；" +
-        "当前轮证据摘要只带事件统计与最近 8 条预览，完整事件可用 action=events（id/offset/limit）或 reverse_evidence 的 injectionEvents 按脚本分页读取；action=unload 卸载脚本。需要控制面板（顶部「控制面板」按钮切换的右侧视图：实时日志与触发按钮）时，参照 templates/frida-panel.js 模板编写脚本，" +
+        "当前轮证据摘要只带事件统计与最近 8 条预览，完整事件可用 action=events（id/offset/limit）或 reverse_evidence 的 injectionEvents 按脚本分页读取；action=unload 卸载脚本。需要控制面板（分析助手工具栏「控制面板」视图：实时日志与触发按钮）时，参照 templates/frida-panel.js 模板编写脚本，" +
         "测试通过后用 action=register 注册正在运行的脚本（title、可选 description 与 buttons；需要用户输入文本的操作在按钮上声明 input，处理函数第一个参数会收到输入文本）。",
       scripts,
       events,
@@ -2884,6 +3152,18 @@ export function evidence(c: Case) {
           error: c.packaging.error?.slice(0, 900),
         }
       : undefined,
+    injector: c.injector
+      ? {
+          status: c.injector.status,
+          pid: c.injector.pid,
+          arch: c.injector.arch,
+          port: c.injector.port,
+          dll: c.injector.dllFile,
+          startedAt: c.injector.startedAt,
+          updatedAt: c.injector.updatedAt,
+          error: c.injector.error?.slice(0, 500),
+        }
+      : undefined,
     tests: c.tests
       ? {
           total: c.tests.results.length,
@@ -2972,10 +3252,10 @@ export function register(
     name: "frida_inject",
     label: "注入 Frida 脚本",
     description:
-      "Frida 观测运行中（聊天框下方「Frida」开关已打开）时，把 AI 编写的 Frida JavaScript 程序注入当前进程。事件通过流式通道实时推送并保存在当前任务，保存不设返回条数或长度上限。" +
+      "Frida 观测运行中（分析助手聊天框下方「Frida 注入」开关已打开）时，把 AI 编写的 Frida JavaScript 程序注入当前进程。事件通过流式通道实时推送并保存在当前任务，保存不设返回条数或长度上限。" +
       "action=inject 需要 script（最多 20000 字符，同时运行的脚本数量不限），注入后立即返回脚本编号（如 p1），send() 回传的数据随后实时到达；" +
       "action=events 分页读取事件（可用 id 过滤脚本，offset 指定起点，limit 指定条数，默认 50 条、最多 200 条）；action=unload 需要 id 卸载脚本；action=list 查看脚本；" +
-      "action=register 把正在运行的脚本注册为「控制面板」视图的控制面板：需要 id（脚本编号）、title（面板标题）、可选 description 与 buttons（[{id, label}]，id 对应模板 handlers 中的函数名，用户点击按钮时执行该函数并把结果作为日志回传）。" +
+      "action=register 把正在运行的脚本注册为分析助手工具栏「控制面板」视图的控制面板：需要 id（脚本编号）、title（面板标题）、可选 description 与 buttons（[{id, label}]，id 对应模板 handlers 中的函数名，用户点击按钮时执行该函数并把结果作为日志回传）。" +
       "控制面板脚本模板见 templates/frida-panel.js。injection.available 为 false（Frida 未运行或观测已结束）时不能注入。",
     parameters: Type.Object({
       action: Type.Optional(

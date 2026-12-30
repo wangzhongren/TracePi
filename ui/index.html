@@ -32,18 +32,28 @@
           <button class="icon" data-act="sidebar" aria-label="切换侧栏"><i data-i="panel"></i></button>
           <span class="divide"></span><b>分析工作台</b>
           <div id="crumb"></div>
+          <span class="divide"></span>
+          <div class="assistant-tabs" role="tablist" aria-label="助手切换">
+            <button type="button" role="tab" aria-selected="true" class="assistant-tab on" data-act="assistant-tab" data-assistant="analysis" title="分析助手：静态分析、Frida 注入、控制面板与记录报告"><i data-i="spark"></i><span>分析助手</span></button>
+            <button type="button" role="tab" aria-selected="false" class="assistant-tab" data-act="assistant-tab" data-assistant="inject" title="注入助手：注入脚本、打包脚本与打包会话"><i data-i="binary"></i><span>注入助手</span></button>
+          </div>
           <span class="spacer"></span>
           <span class="service"><span class="green-dot"></span>本地服务在线</span>
           <span class="divide"></span>
           <button data-act="settings" class="pill" id="model"></button>
         </div>
         <div class="toolbar" role="toolbar" aria-label="视图工具栏">
-          <div class="view-tabs" aria-label="视图切换">
+          <div class="view-tabs" data-tabs="analysis" aria-label="分析助手工具栏">
             <button class="view-tab" data-act="view" data-view="static" aria-pressed="true" title="右侧显示静态分析"><i data-i="layers"></i><span>静态分析</span></button>
-            <button class="view-tab" data-act="view" data-view="frida" aria-pressed="false" title="右侧显示 Frida 注入"><i data-i="spark"></i><span>Frida 注入</span></button>
+            <button class="view-tab" data-act="view" data-view="frida" aria-pressed="false" title="右侧显示 Frida 动态观测与功能观察"><i data-i="pulse"></i><span>Frida 注入</span></button>
             <button class="view-tab" data-act="view" data-view="panels" aria-pressed="false" title="右侧显示全部控制面板"><i data-i="sliders"></i><span>控制面板</span></button>
-            <button class="view-tab" data-act="view" data-view="package" aria-pressed="false" title="右侧显示 MinHook 打包"><i data-i="binary"></i><span>MinHook 打包</span></button>
             <button class="view-tab" data-act="view" data-view="records" aria-pressed="false" title="右侧显示记录与报告"><i data-i="file"></i><span>记录与报告</span></button>
+          </div>
+          <div class="view-tabs" data-tabs="inject" aria-label="注入助手工具栏" hidden>
+            <button class="view-tab" data-act="view" data-view="inject-scripts" aria-pressed="false" title="右侧显示注入脚本"><i data-i="spark"></i><span>注入脚本</span></button>
+            <button class="view-tab" data-act="view" data-view="inject-package" aria-pressed="false" title="右侧选择要打包的脚本"><i data-i="check"></i><span>打包脚本</span></button>
+            <button class="view-tab" data-act="view" data-view="package" aria-pressed="false" title="右侧显示 MinHook 打包会话"><i data-i="binary"></i><span>打包会话</span></button>
+            <button class="view-tab" data-act="view" data-view="inject-test" aria-pressed="false" title="右侧显示注入器测试"><i data-i="play"></i><span>测试</span></button>
           </div>
           <span class="spacer"></span>
           <button id="focus" data-act="focus" hidden></button>

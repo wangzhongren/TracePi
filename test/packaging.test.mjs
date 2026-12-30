@@ -327,10 +327,12 @@ test("packaging session converts selected scripts, retries after compile errors 
   assert.equal(scriptManifest.scripts[0].panel.buttons[1].input.required, true);
   assert.equal(scriptManifest.scripts[0].panel.buttons[1].input.multiline, true);
   const pkgChat = done.chat.filter((t) => t.assistant === "inject" && t.action === "package");
-  assert.equal(pkgChat.length, 1);
-  assert.equal(pkgChat[0].source, "打包会话");
-  assert.match(pkgChat[0].a, /打包会话完成/);
-  assert.match(pkgChat[0].a, new RegExp("ws://127.0.0.1:" + port));
+  assert.equal(pkgChat.length, 2);
+  assert.match(pkgChat[0].a, /打包会话已开始/);
+  assert.ok(pkgChat[0].a.includes("f1"));
+  assert.equal(pkgChat[1].source, "打包会话");
+  assert.match(pkgChat[1].a, /打包会话完成/);
+  assert.match(pkgChat[1].a, new RegExp("ws://127.0.0.1:" + port));
   const ev = evidence(done).packaging;
   assert.equal(ev.status, "ready");
   assert.equal(ev.port, port);
@@ -361,9 +363,10 @@ test("packaging session fails cleanly after repeated invalid output", async () =
   assert.equal(prompts.length, 3);
   assert.ok(prompts[2].includes("上一次生成未通过编译"));
   assert.match(done.packaging.error, /tracepi_runtime/);
-  const pkgChat = done.chat.find((t) => t.action === "package" && t.assistant === "inject");
-  assert.ok(pkgChat);
-  assert.match(pkgChat.a, /打包会话失败/);
+  const pkgChat = done.chat.filter((t) => t.action === "package" && t.assistant === "inject");
+  assert.ok(pkgChat.length >= 2);
+  assert.match(pkgChat[0].a, /打包会话已开始/);
+  assert.match(pkgChat.at(-1).a, /打包会话失败/);
   assert.equal(JSON.parse(readFileSync(join(flow.dir, c.id, "package", "package.json"), "utf8")).status, "failed");
 });
 
@@ -530,6 +533,9 @@ test("HTTP API: assistant-scoped clear, inject asks, package session, download a
   const started = await send("package-start", { id, scripts: ["f1"], port, model });
   assert.ok(started.record.packaging);
   assert.equal(started.record.packaging.port, port);
+  assert.match(started.record.chat.at(-1).a, /打包会话已开始/);
+  assert.equal(started.record.chat.at(-1).assistant, "inject");
+  assert.equal(started.record.chat.at(-1).source, "打包会话");
   let current;
   for (let i = 0; i < 400; i++) {
     const state = await send("state", { id });

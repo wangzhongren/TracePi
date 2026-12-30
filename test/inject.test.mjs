@@ -378,6 +378,17 @@ test("injection responses have no event cap and panels register, persist and tri
   await assert.rejects(flow.registerPanel(id, { scriptId: "p1", title: "面板" }), /正在运行的注入脚本/);
   const done = await flow.finish(id, true);
   assert.match(done.report, /"action":"status"/);
+
+  // 删除控制面板：只移除面板注册，保留脚本记录、源码与已回传事件，结束观测后也可清理
+  const cleaned = await flow.removePanel(id, "p1");
+  assert.equal(cleaned.injections.scripts.find((s) => s.id === "p1").panel, undefined);
+  assert.equal(cleaned.injections.scripts.find((s) => s.id === "p1").source, "/* LARGE_PAYLOAD */");
+  assert.ok(cleaned.injections.events.some((e) => e.script === "p1"));
+  const savedClean = JSON.parse(readFileSync(join(dir, id, "case.json"), "utf8"));
+  assert.equal(savedClean.injections.scripts.find((s) => s.id === "p1").panel, undefined);
+  assert.equal(savedClean.injections.scripts.find((s) => s.id === "p1").purpose, "大负载");
+  await assert.rejects(flow.removePanel(id, "p1"), /没有找到控制面板/);
+  await assert.rejects(flow.removePanel(id, "p99"), /没有找到控制面板/);
 });
 
 test("panel scripts survive script history pruning and injections are saved immediately", async () => {
@@ -765,6 +776,12 @@ test("SSE streams live injection events and panel-trigger calls the script actio
     });
     assert.equal(rejected.ok, false);
     assert.match((await rejected.json()).error, /面板按钮不存在/);
+    // 删除控制面板：API 返回更新后的任务状态，脚本记录与事件保留
+    const deleted = await send("panel-delete", { id, script: injected.id });
+    const keptScript = deleted.record.injections.scripts.find((s) => s.id === injected.id);
+    assert.equal(keptScript.panel, undefined);
+    assert.equal(keptScript.purpose, "面板");
+    assert.ok(deleted.record.injections.events.some((e) => e.script === injected.id));
   } finally {
     clearTimeout(guard);
     controller.abort();

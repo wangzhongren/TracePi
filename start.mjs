@@ -508,6 +508,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
     autoReview: c.autoReview,
     injections: c.injections ?? null,
     packaging: c.packaging ?? null,
+    injector: c.injector ?? null,
   });
   // 独立控制面板页面的数据：只包含指定控制面板脚本的元数据、源码与该脚本的日志。
   const panelPayload = (c, scriptId) => {
@@ -1072,6 +1073,9 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
         case "panel-trigger": {
           return await flow.triggerScript(a.id, a.script, a.action, a.input);
         }
+        case "panel-delete": {
+          return state(await flow.removePanel(a.id, a.script));
+        }
         case "auto-review": {
           if (typeof a.enabled !== "boolean") throw Error("参数无效。");
           if (flow.current?.id !== a.id) throw Error("只能为正在观测的活动任务开启自动研判。");
@@ -1171,6 +1175,14 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
           const result = await flow.rebuildPackage(a.id);
           return state(result.record);
         }
+        case "injector-start": {
+          const result = await flow.startInjector(a.id);
+          return state(result.record);
+        }
+        case "injector-stop": {
+          const result = await flow.stopInjector(a.id);
+          return state(result.record);
+        }
         default:
           throw Error("未知操作");
       }
@@ -1208,7 +1220,7 @@ export async function start({ dir, port = 0, open = false, settingsDir, sampleIn
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
     const csp =
-      "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+      "default-src 'self'; connect-src 'self' ws://127.0.0.1:*; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
     res.setHeader("Content-Security-Policy", csp);
     res.setHeader("Referrer-Policy", "no-referrer");
     const fail = (status, error) => {
