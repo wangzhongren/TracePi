@@ -19,7 +19,7 @@ description: TracePi 注入助手：编写和调试 Frida 注入脚本、注册�
 
 ## MinHook 打包会话
 
-用户在右侧「Frida 注入」视图勾选**双向控制面板脚本**并点击「开启打包会话」后，工作台会创建 `packaging` 记录，目标是把选中的控制面板脚本转换为原生 `hooks.gen.cpp`，再与 `native/tracepi_runtime.cpp`（MinHook + WebSocket 服务）一起编译为 `cases/<任务 ID>/package/TracePiHooks.dll`。只有已注册控制面板且带触发按钮（能双向通信）的脚本才会被转换，普通注入探针脚本不转换；用户要求转换普通脚本时应说明限制。工作台会自动调用模型完成转换与编译；你也可以在该会话失败后或用户直接要求时接手修复：
+用户在顶部「MinHook 打包」视图勾选**双向控制面板脚本**并点击「开启打包会话」后，工作台会创建 `packaging` 记录，目标是把选中的控制面板脚本转换为原生 `hooks.gen.cpp`，再与 `native/tracepi_runtime.cpp`（MinHook + WebSocket 服务）一起编译为 `cases/<任务 ID>/package/TracePiHooks.dll`。只有已注册控制面板且带触发按钮（能双向通信）的脚本才会被转换，普通注入探针脚本不转换；用户要求转换普通脚本时应说明限制。工作台会自动调用模型完成转换与编译；你也可以在该会话失败后或用户直接要求时接手修复：
 
 1. 调用 reverse_evidence 查看 injections 与 packaging（状态、选中脚本、目录 `cases/<任务 ID>/package`、错误、buildLog）。用 shell 查看 `cases/<任务 ID>/package/scripts.json`、`hooks.gen.cpp`、`build.log`。
 2. 先读 `native/PACKAGING.md` 与 `native/example_hooks.cpp`，严格按运行时 API（`tp::Json`、`TP_ADD_HOOK`、`TP_ADD_ACTION`、`tp::HookEvent`/`tp::EmitEvent`）和 WebSocket 协议生成/修改 `cases/<任务 ID>/package/hooks.gen.cpp`：
