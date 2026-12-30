@@ -65,11 +65,16 @@ async function vault(mode, profile, value) {
   });
 }
 
-function safeMessage(status) {
+function safeMessage(status, detail = "") {
   if ([401, 403].includes(status)) return "认证失败，请核对 API Key 和模型权限。";
   if (status === 404) return "找不到接口或模型，请核对 Base URL 和模型名称。";
   if (status === 429) return "模型服务限流或配额不足，请稍后重试。";
   if (status >= 300 && status < 400) return "接口发生重定向，请直接填写最终地址。";
+  if (status >= 500) {
+    if (/(?<![0-9])429(?![0-9])|rate.?limit|too many requests|quota|限流/i.test(String(detail)))
+      return "上游模型服务限流，已自动重试仍未恢复，请稍后重试。";
+    return "模型服务暂时不可用，已自动重试仍未恢复，请稍后重试。";
+  }
   if (status >= 400) return "服务返回 HTTP " + status + "，请检查接口类型和模型名称。";
   if (!status) return "无法连接模型服务，请检查网络、证书和 Base URL。";
   return "模型未返回有效文本，请检查接口类型和模型的流式输出支持。";
@@ -131,7 +136,7 @@ function provider(profile, reasoning = false) {
   const api = protocols[kind];
   const expected = endpoint(kind, baseUrl).target;
   const adapter = getApiProvider(api);
-  const transport = { status: 0 };
+  const transport = { status: 0, detail: "" };
   const definition = {
     id: name,
     name,
@@ -162,6 +167,7 @@ function provider(profile, reasoning = false) {
     models: [definition],
     streamSimple(model, context, options) {
       transport.status = 0;
+      transport.detail = "";
       return adapter.streamSimple(model, context, {
         ...options,
         apiKey: key || "local-no-key",
@@ -179,6 +185,11 @@ function provider(profile, reasoning = false) {
           }
           const r = await fetch(input, { ...init, headers, redirect: "manual" });
           transport.status = r.status;
+          if (r.status >= 400) {
+            try {
+              transport.detail = (await r.clone().text()).slice(0, 4000);
+            } catch {}
+          }
           if (r.status >= 300 && r.status < 400) throw Error("拒绝重定向");
           return asStream(r, kind);
         },
@@ -273,7 +284,7 @@ export class ModelSettings {
         throw Error();
       return { elapsed: Date.now() - started };
     } catch {
-      throw Error(signal.aborted ? "连接超时，请检查服务是否可用。" : safeMessage(transport.status));
+      throw Error(signal.aborted ? "连接超时，请检查服务是否可用。" : safeMessage(transport.status, transport.detail));
     }
   }
   async install(runtime, kind, reasoning = false) {
@@ -285,7 +296,7 @@ export class ModelSettings {
     runtime.registerProvider(id, config);
     return {
       choice: runtime.getModel(id, profile.name),
-      failure: () => safeMessage(transport.status),
+      failure: () => safeMessage(transport.status, transport.detail),
       redact: (s) => (profile.key ? s.replaceAll(profile.key, "[已隐藏]") : s),
     };
   }

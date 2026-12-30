@@ -1,9 +1,9 @@
 import { bindRecords, records } from "./records.js";
 import { Marked } from "/marked.esm.js";
 const $ = (s) => document.querySelector(s);
-// 右侧面板按顶部按钮切换三个视图：静态分析、Frida 注入、记录与报告。
+// 右侧面板按顶部按钮切换四个视图：静态分析、Frida 注入、控制面板、记录与报告。
 let view = "static";
-const panelViews = { static: "静态分析", frida: "Frida 注入", records: "记录与报告" };
+const panelViews = { static: "静态分析", frida: "Frida 注入", panels: "控制面板", records: "记录与报告" };
 const targetViews = {
   "sections-card": "static",
   "imports-card": "static",
@@ -14,7 +14,7 @@ const targetViews = {
   "inj-card": "frida",
   "scripts-card": "frida",
   "package-card": "frida",
-  "panels-card": "frida",
+  "panels-card": "panels",
   "tests-card": "records",
   "testpage-card": "records",
   "report-card": "records",
@@ -42,6 +42,7 @@ const glyphs = {
   copy: "M10 8h9q2 0 2 2v9q0 2-2 2h-9q-2 0-2-2v-9q0-2 2-2ZM15 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h1",
   play: "M6 4.7q0-1.9 1.7-.9l12 7.3q1.5.9 0 1.8l-12 7.3q-1.7 1-1.7-.9Z",
   pause: "M8 5v14M16 5v14",
+  sliders: "M4 7h8M16 7h4M4 17h4M12 17h8M14 4v6M8 14v6",
   layers: "m2 7 10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5",
   spark:
     "M10 3c-1.4 6.1-2.4 7-8 9 5.6 1.6 6.6 2.6 8 9 1.5-6.4 2.4-7.4 8-9-5.6-2-6.5-2.9-8-9ZM19 2v6m-3-3h6M19 16v5m-2.5-2.5h5",
@@ -462,7 +463,7 @@ function updatePackageCard() {
   el.outerHTML = packageCard();
 }
 function openPanel(target) {
-  const next = target ? (target.startsWith("panel-") ? "frida" : targetViews[target]) : "";
+  const next = target ? (target.startsWith("panel-") ? "panels" : targetViews[target]) : "";
   if (next && panelViews[next]) view = next;
   panelOpen = true;
   syncPanels();
@@ -675,21 +676,22 @@ function panelLogs(scriptId, events) {
     )
     .join("");
 }
-// 「Frida 注入」视图的控制面板列表：只列出已注册控制面板脚本；显示脚本信息与源码，点击在控制台窗口的标签页中打开控制面板。
+// 「控制面板」视图：集中列出当前任务的全部已注册控制面板（含已停止的历史面板），点击在控制台窗口中打开标签页。
 function panels() {
   const scripts = (c?.injections?.scripts ?? [])
     .filter((s) => s.panel)
     .sort((a, b) => String(b.panel.registeredAt || "").localeCompare(String(a.panel.registeredAt || "")));
-  if (!scripts.length) return "";
-  return `<section class="card panel-card" id="panels-card"><div class="card-head">${icon("spark")}<h2>控制面板</h2><span class="count">${scripts.length}</span><span class="spacer"></span><small class="record-mode">点击在控制台窗口中以标签页打开</small></div>
-  <div class="text"><p>控制面板脚本支持双向通信：控制台窗口把多个控制面板合并为标签页，在标签页中左侧菜单选择操作，中间查看描述、填写输入并执行、查看返回结果，右侧查看收到的消息内容与滚动日志。只有已注册且带触发按钮的控制面板脚本才能转为 MinHook DLL。</p></div>
-  <div class="panel-list">${scripts
-    .map((s) => {
-      const p = s.panel;
-      const running = live() && !s.removedAt && !s.error;
-      const bidir = isPackableScript(s);
-      const status = s.error ? "失败" : running ? "运行中" : s.removedAt ? "已停止" : "未运行";
-      return `<div class="panel-item ${running ? "running" : ""}" id="panel-${esc(s.id)}">
+  return `<section class="card panel-card" id="panels-card"><div class="card-head">${icon("sliders")}<h2>控制面板</h2><span class="count">${scripts.length}</span><span class="spacer"></span><small class="record-mode">全部控制面板 · 点击在控制台窗口中以标签页打开</small></div>
+  <div class="text"><p>这里列出当前任务的全部控制面板。控制台窗口把多个控制面板合并为标签页，在标签页中左侧菜单选择操作，中间查看描述、填写输入并执行、查看返回结果，右侧查看收到的消息内容与滚动日志。只有已注册且带触发按钮的控制面板脚本才能转为 MinHook DLL。</p></div>
+  <div class="panel-list">${
+    scripts.length
+      ? scripts
+          .map((s) => {
+            const p = s.panel;
+            const running = live() && !s.removedAt && !s.error;
+            const bidir = isPackableScript(s);
+            const status = s.error ? "失败" : running ? "运行中" : s.removedAt ? "已停止" : "未运行";
+            return `<div class="panel-item ${running ? "running" : ""}" id="panel-${esc(s.id)}">
       <button class="panel-open-btn" type="button" data-act="open-panel-page" data-script="${esc(s.id)}" title="在控制台窗口中打开控制面板标签页">
         <span class="panel-open-main">
           <span class="panel-open-title">${icon("spark")}<strong>${esc(p.title)}</strong></span>
@@ -704,8 +706,10 @@ function panels() {
         <details class="script-source"><summary>查看脚本 · ${(s.source || "").length} 字符</summary><pre><code>${esc(s.source || "")}</code></pre></details>
       </div>
     </div>`;
-    })
-    .join("")}</div></section>`;
+          })
+          .join("")
+      : '<div class="panel-empty muted">当前任务还没有已注册的控制面板。Frida 运行时，可让注入助手编写并注入脚本后注册控制面板。</div>'
+  }</div></section>`;
 }
 function scriptStatus(s) {
   if (s.error) return "失败：" + s.error;
@@ -1106,7 +1110,8 @@ function inspectorContent() {
     <button class="outline" disabled>${icon("play")}启动 Frida</button>
     <small>完成静态分析后可用</small></div>`;
   if (view === "static") return [sections(), imports(), exportsCard(), assets(), researchCard()].join("");
-  if (view === "frida") return [panels(), scriptsCard(), packageCard(), dynamic(), watchPanel()].join("");
+  if (view === "frida") return [scriptsCard(), packageCard(), dynamic(), watchPanel()].join("");
+  if (view === "panels") return panels();
   const parts = [records(c, !!model)];
   if (c.phase === "complete" || c.tests) parts.push(testsPanel(), testPagePanel());
   if (c.report) parts.push(report());
@@ -1163,7 +1168,7 @@ function intro() {
     : `样本为 <strong>${esc(s.arch)} ${esc(s.format)}</strong> ${s.kind === "dll" ? "DLL" : "程序"}，包含 <strong>${s.sections.length}</strong> 个区段${s.exports?.length ? `，导出 <strong>${s.exportTotal ?? s.exports.length}</strong> 个符号` : ""}，从 <strong>${s.importTotal}</strong> 个库导入了 <strong>${s.importCount}</strong> 个符号。`;
   const hint = pendingReport()
     ? live()
-      ? "在聊天里描述操作和结果；Frida 运行中注入已自动开启，可让 AI 编写 Frida 注入脚本并注册控制面板。右侧「控制面板」列出已注册脚本，点击后在控制台窗口的标签页中操作：左侧菜单选择操作，中间是描述、输入与返回结果，右侧是收到的消息与滚动日志。"
+      ? "在聊天里描述操作和结果；Frida 运行中注入已自动开启，可让 AI 编写 Frida 注入脚本并注册控制面板。顶部「控制面板」列出当前任务的全部已注册控制面板，点击后在控制台窗口的标签页中操作：左侧菜单选择操作，中间是描述、输入与返回结果，右侧是收到的消息与滚动日志。"
       : "在聊天里描述操作和结果，功能文档与调用表会随对话更新。"
     : c.phase === "failed"
       ? "尚未生成报告，请检查错误信息。"
@@ -1450,7 +1455,10 @@ function updateLive(result) {
     summary.innerHTML = intro();
     $(".summary")?.replaceWith(summary.firstElementChild);
   }
-  if ((changed || watchChanged || injChanged || pkgChanged) && view === "frida") {
+  if (
+    (view === "frida" && (changed || watchChanged || injChanged || pkgChanged)) ||
+    (view === "panels" && injChanged)
+  ) {
     const body = $(".inspector-body");
     const offset = body?.scrollTop || 0;
     const logs = panelLogPositions();
@@ -1583,7 +1591,7 @@ async function ask(q, images = []) {
     pending: true,
     ...(assistant === "inject" ? { assistant: "inject" } : {}),
     ...(images.length ? { images: images.map((im) => ({ preview: im.preview, name: im.name })) } : {}),
-    stream: { text: "", thinkingText: "", tool: "" },
+    stream: { text: "", thinkingText: "", tool: "", retry: "" },
   };
   chat = [...chat, msg];
   assistantDrafts[assistant] = "";
@@ -1630,8 +1638,9 @@ async function ask(q, images = []) {
       thinkText.innerHTML = renderMarkdown(thinking);
       thinkText.scrollTop = thinkText.scrollHeight;
     }
-    status.textContent = msg.stream.tool;
-    status.hidden = !msg.stream.tool;
+    status.className = "stream-status" + (msg.stream.retry ? " retry" : "");
+    status.textContent = msg.stream.retry || msg.stream.tool;
+    status.hidden = !status.textContent;
     const list = $(".messages");
     if (list) list.scrollTop = list.scrollHeight;
   };
@@ -1639,6 +1648,15 @@ async function ask(q, images = []) {
     if (event.type === "message_start") {
       msg.stream.text = "";
       msg.stream.tool = "";
+      msg.stream.retry = "";
+    } else if (event.type === "retry") {
+      msg.stream.retry = event.active
+        ? `模型服务暂时不可用，${Math.max(1, Math.ceil((Number(event.delayMs) || 0) / 1000))} 秒后自动重试（第 ${event.attempt}/${event.maxAttempts} 次）…`
+        : "";
+      if (event.active) {
+        msg.stream.text = "";
+        msg.stream.tool = "";
+      }
     } else if (event.type === "text") {
       msg.stream.text += event.delta || "";
     } else if (event.type === "thinking") {
@@ -2213,11 +2231,11 @@ document.addEventListener("click", async (e) => {
       "使用 TracePi",
       `<p><strong>1　静态分析（静态研究优先）</strong><br>顶部「静态分析」按钮把右侧面板切换到静态分析视图；点击「新建分析」选择本机 EXE 或 DLL，样本大小不设限制。此阶段只读取文件。点击色块定位区段，展开导入库查看符号；「导出表」列出 DLL/EXE 的导出符号；「资源与同目录文件」列出嵌入资源（以 MZ/PE 头开头的会标记为疑似嵌入 DLL/EXE）、PE 末尾覆盖层，以及同目录的 DLL/EXE/资源文件，并与导入表、运行时模块对照，DLL/EXE 可点「分析」单独打开静态信息。连接模型后，可让 AI 通过 shell 运行 worker.py 的静态研究命令（peinfo/strings/functions/disasm/xrefs：PE/编译信息与 PDB、字符串搜索、函数列表、反汇编与交叉引用），并能以同目录伴随 DLL/EXE 为目标做同样的静态研究。工作流是先完成静态研究形成假设，再用 Frida 调试和验证运行时行为。需要确认目标界面或操作后的界面变化时，AI 可通过 shell 运行 worker.py shot 截取目标进程窗口（PNG 保存到 cases/<任务 ID>/screenshots/）并用 read 查看截图（需支持图片输入的模型）。DLL 不能直接运行，只支持静态分析。</p>
   <p><strong>2　Frida 开关（调试与验证）</strong><br>聊天框下方的「Frida」开关用于启动和停止观测，是静态研究之后的调试验证手段：AI 会先静态定位候选函数、字符串和 API，再注入调试脚本核对。打开后核对程序路径并确认，即在本机直接运行程序并启动 Frida，无沙箱，仅运行可信且获授权的程序；再次关闭会停止观测并生成报告（默认保留程序运行）。若程序清单要求管理员权限（requireAdministrator），打开 Frida 开关时会弹出 UAC 请求以管理员身份重新启动 TracePi 并回到当前任务（也可关闭 TracePi 后右键「启动工作台.cmd」以管理员身份运行）。只要没有手动停止且目标程序仍在运行，观测会一直存在：会话意外断开或 TracePi 重启后会自动重新连接到同一进程继续观测。任务不会锁定：生成报告后重新打开「Frida」开关可再次确认运行并在同一任务里继续观察，停止时会按最新记录重新生成报告并更新测试结果。</p>
-  <p><strong>3　Frida 注入与控制面板</strong><br>顶部「Frida 注入」按钮把右侧面板切换到 Frida 注入视图，集中显示 Frida 动态观测、模块清单、注入脚本和控制面板。Frida 运行期间注入自动开启：连接模型后，主聊天可以直接编写 Frida 脚本并通过 frida_inject 注入当前进程，脚本用 send() 回传的数据会实时流式显示在该页面，不限制条数或长度。AI 可参照模板 templates/frida-panel.js 编写脚本，注入测试通过后把正在运行的脚本注册为控制面板。右侧「控制面板」卡片列出已注册的控制面板脚本（标题、状态、用途与可展开的脚本源码），点击条目会用 Electron 独立窗口打开该控制面板：窗口左侧是菜单（选择操作），中间上方显示所选操作的描述，操作声明了 input 时会显示输入框和「执行」按钮，中间下方显示最近一次操作的返回结果；最右侧上方是最新收到的消息内容，下方是滚动日志（send() 回传，不限制条数或长度）。模型编写的脚本会在目标进程内执行，请先核对脚本内容；脚本错误不影响观测，观测结束后只能查看脚本与历史日志。右侧「注入脚本」列表会显示每个脚本的用途、状态和源码，但只有已注册且带触发按钮的双向控制面板脚本可勾选并转为 MinHook，普通探针脚本不会转换。</p>
+  <p><strong>3　Frida 注入与控制面板</strong><br>顶部「Frida 注入」按钮把右侧面板切换到 Frida 注入视图，集中显示 Frida 动态观测、模块清单、注入脚本和打包会话；顶部单独的「控制面板」按钮显示当前任务的全部已注册控制面板（含已停止的历史面板）。Frida 运行期间注入自动开启：连接模型后，主聊天可以直接编写 Frida 脚本并通过 frida_inject 注入当前进程，脚本用 send() 回传的数据会实时流式显示在该页面，不限制条数或长度。AI 可参照模板 templates/frida-panel.js 编写脚本，注入测试通过后把正在运行的脚本注册为控制面板。「控制面板」视图列出全部已注册的控制面板脚本（标题、状态、用途与可展开的脚本源码），点击条目会在控制台窗口中以标签页打开该控制面板：标签页左侧是菜单（选择操作），中间上方显示所选操作的描述，操作声明了 input 时会显示输入框和「执行」按钮，中间下方显示最近一次操作的返回结果；最右侧上方是最新收到的消息内容，下方是滚动日志（send() 回传，不限制条数或长度）。模型编写的脚本会在目标进程内执行，请先核对脚本内容；脚本错误不影响观测，观测结束后只能查看脚本与历史日志。右侧「注入脚本」列表会显示每个脚本的用途、状态和源码，但只有已注册且带触发按钮的双向控制面板脚本可勾选并转为 MinHook，普通探针脚本不会转换。</p>
   <p><strong>6　两个助手页签与 MinHook 打包</strong><br>页面上方是「分析助手」与「注入助手」两个助手页签，各自保存独立的对话历史：分析助手负责静态研究、Frida 调试验证、功能观察和报告；注入助手负责编写/注入 Frida 脚本、注册控制面板，以及处理 MinHook 打包会话。在右侧「Frida 注入」视图勾选一个或多个双向控制面板脚本（已注册带触发按钮的控制面板；普通脚本不可勾选）并点击「开启打包会话」，注入助手会把选中的控制面板脚本转换为 MinHook 原生钩子与动作源码 hooks.gen.cpp，并编译为 <code>TracePiHooks.dll</code>（需要项目 .venv 中的 ziglang；仅支持 x64 / x86 样本）。外部可通过 WebSocket 的 action 命令触发原控制面板按钮对应的动作，并通过事件接收原日志数据。DLL 内置 WebSocket 服务（默认端口 17654，仅监听 127.0.0.1），加载到目标进程后自动启动，外部客户端可发送 JSON 命令（list/enable/disable/action/events/ping）管理或触发钩子，钩子数据会以 event 消息推送，并支持 events 命令补读最多 512 条环形缓存。打包失败时可点「重新编译」，或点「让注入助手修复」切换到注入助手让它读取源码与编译日志排查。</p>
   <p><strong>4　持续功能观察</strong><br>Frida 观测中，在聊天里说出想研究的功能，例如“我要分析导出 PDF 功能”。工作台立即取新快照作为基线，之后后台持续采样并把相邻快照的模块差异写入功能观察表（时间相关，待验证，不等于函数调用）。说“重点看打印相关的变化”可生成新版筛选规则，“再测一次导出 PDF”归档新一轮，“现在分析打印功能”切换目标，“这项操作完成了”结束当前时段并保留 Frida 会话。周期约 2 秒，与页面是否打开无关。</p>
   <p><strong>5　测试与 DLL、测试页面</strong><br>在右侧面板生成观测报告后，从同一份记录生成测试用例（AI 提案或本地默认），结果分为通过、有差异、证据不足；还可把固定的比较规则编译为托管类库 TracePiChecks.dll 与独立测试程序并打开只读独立测试页，支持模块搜索与“仅看变化”筛选。重新观测并停止后，测试结果会按最新记录自动更新。</p>
-  <p><strong>逆向报告</strong><br>停止观测后保存到项目 cases 目录，可预览或导出 Markdown，报告会附上功能观察、注入采集与测试结果。</p><p>在中间连续提问；顶部按钮切换右侧面板的三个视图：「静态分析」（区段、导入表、文件信息、导出表、资源与同目录文件、静态研究说明）、「Frida 注入」（动态观测、注入日志与控制面板）、「记录与报告」（功能文档与调用记录、测试和报告）。回复过程中输入框右侧会显示「暂停」按钮，点击后中止当前模型请求并保留已生成的内容。对话回复与思考过程用 Markdown 渲染，思考内容默认折叠可展开；输入框可点击图片按钮或粘贴截图（每条最多 4 张），图片随问题发送给支持图片输入的模型，并保存在任务目录供以后查看。试试“先静态研究入口函数”“搜索字符串并找到引用函数”“查看依赖摘要”“继续验证”“下载报告”；在注入助手页签可让它编写 Frida 脚本、注册控制面板或修复打包错误。模型设置支持 OpenAI 和 Anthropic 接口，分析助手未连接时使用本地规则，注入助手需要连接模型。</p>`,
+  <p><strong>逆向报告</strong><br>停止观测后保存到项目 cases 目录，可预览或导出 Markdown，报告会附上功能观察、注入采集与测试结果。</p><p>在中间连续提问；顶部按钮切换右侧面板的四个视图：「静态分析」（区段、导入表、文件信息、导出表、资源与同目录文件、静态研究说明）、「Frida 注入」（动态观测、注入脚本与打包）、「控制面板」（当前任务的全部控制面板，点击后在控制台窗口的标签页中操作）、「记录与报告」（功能文档与调用记录、测试和报告）。回复过程中输入框右侧会显示「暂停」按钮，点击后中止当前模型请求并保留已生成的内容。对话回复与思考过程用 Markdown 渲染，思考内容默认折叠可展开；输入框可点击图片按钮或粘贴截图（每条最多 4 张），图片随问题发送给支持图片输入的模型，并保存在任务目录供以后查看。试试“先静态研究入口函数”“搜索字符串并找到引用函数”“查看依赖摘要”“继续验证”“下载报告”；在注入助手页签可让它编写 Frida 脚本、注册控制面板或修复打包错误。模型设置支持 OpenAI 和 Anthropic 接口，分析助手未连接时使用本地规则，注入助手需要连接模型。</p>`,
     );
 });
 try {

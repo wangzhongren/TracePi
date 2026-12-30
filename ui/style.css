@@ -1419,6 +1419,10 @@ details.think .think-text {
 .stream-status[hidden] {
   display: none;
 }
+.stream-status.retry::before {
+  background: #d99026;
+  animation: none;
+}
 @keyframes stream-dot {
   0%,
   100% {

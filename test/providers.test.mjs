@@ -285,6 +285,108 @@ test("Pi automatically maintains one feature and its calls during observation ac
   assert.deepEqual(restored.chat, []);
 });
 
+test("model requests automatically retry upstream 429 wrapped in 500 responses", async (t) => {
+  let calls = 0;
+  let failAlways = false;
+  const gateway = createServer(async (req, res) => {
+    let raw = "";
+    for await (const b of req) raw += b;
+    calls++;
+    if (failAlways || calls <= 2) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: "方舟请求失败，HTTP 429" } }));
+      return;
+    }
+    const body = JSON.parse(raw);
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    const send = (event) => res.write("event: " + event.type + "\ndata: " + JSON.stringify(event) + "\n\n");
+    send({
+      type: "message_start",
+      message: { id: "msg_retry", type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 0 } },
+    });
+    send({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } });
+    send({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "重试后思考" } });
+    send({ type: "content_block_stop", index: 0 });
+    send({ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } });
+    send({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "重试后回答" } });
+    send({ type: "content_block_stop", index: 1 });
+    send({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 3 } });
+    send({ type: "message_stop" });
+    res.end();
+  });
+  await new Promise((ok) => gateway.listen(0, "127.0.0.1", ok));
+  t.after(() => {
+    gateway.closeAllConnections?.();
+    gateway.close();
+  });
+  const baseUrl = "http://127.0.0.1:" + gateway.address().port + "/v1";
+  const folder = join(dir, "retry");
+  const instance = await start({ dir: folder });
+  const { origin, pi, server } = instance;
+  t.after(() => {
+    server.close();
+    pi.session.dispose();
+  });
+  const retry = pi.session.settingsManager.settings.retry;
+  assert.equal(retry.enabled, true);
+  retry.baseDelayMs = 10;
+  retry.maxAgentDelayMs = 40;
+  retry.maxRetries = 3;
+  const html = await (await fetch(origin)).text();
+  const token = html.match(/name="local" content="([^"]+)"/)[1];
+  const headers = { "Content-Type": "application/json", Origin: origin, "X-TracePi": token };
+  const post = async (op, fields = {}) => {
+    const r = await fetch(origin + "/api", { method: "POST", headers, body: JSON.stringify({ op, ...fields }) });
+    const result = await r.json();
+    assert.ok(r.ok, result.error);
+    return result;
+  };
+  const askStream = async (fields) => {
+    const r = await fetch(origin + "/api", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ op: "ask", stream: true, model: saved.active, ...fields }),
+    });
+    assert.ok(r.ok);
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    const events = [];
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let i;
+      while ((i = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, i).trim();
+        buffer = buffer.slice(i + 1);
+        if (line) events.push(JSON.parse(line));
+      }
+    }
+    return events;
+  };
+  const { record } = await post("demo");
+  const saved = await post("settings", { config: { kind: "anthropic", key: fake, name: "retry-model", baseUrl } });
+  const events = await askStream({ id: record.id, question: "自动重试测试" });
+  const retries = events.filter((e) => e.type === "retry" && e.active);
+  assert.equal(retries.length, 2);
+  assert.equal(retries[0].attempt, 1);
+  assert.equal(retries[1].attempt, 2);
+  assert.equal(retries[0].maxAttempts, 3);
+  assert.equal(events.at(-1).type, "result");
+  assert.equal(events.at(-1).result.answer, "重试后回答");
+  assert.equal(events.at(-1).result.chat.at(-1).thinking, "重试后思考");
+  assert.equal(calls, 3);
+  // 超过重试次数后给出上游限流的明确提示，而不是笼统的 HTTP 500。
+  failAlways = true;
+  retry.maxRetries = 1;
+  const before = calls;
+  const failed = await askStream({ id: record.id, question: "持续限流测试" });
+  assert.equal(failed.at(-1).type, "error");
+  assert.match(failed.at(-1).error, /上游模型服务限流/);
+  assert.equal(calls - before, 2);
+});
+
 test("pausing an in-flight chat reply keeps partial output and allows the next turn", async (t) => {
   const bodies = [];
   const gateway = createServer(async (req, res) => {

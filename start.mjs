@@ -56,7 +56,8 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
     return overrides;
   };
   const settingsManager = SettingsManager.inMemory({
-    retry: { enabled: false },
+    // 自动重试上游限流、过载、5xx 与网络中断：指数退避，最长等待 60 秒；对话中可随时点暂停取消。
+    retry: { enabled: true, maxRetries: 5, baseDelayMs: 3000, maxAgentDelayMs: 60000 },
     compaction: {
       enabled: true,
       reserveTokens: 16384,
@@ -276,6 +277,7 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
         // 流式事件：把模型输出的增量实时交给调用方；看门狗在每次事件时重置，长回答不会因总时长被中断。
         // 思考内容即使不流式也要收集到 meta.thinking，随对话保存供页面折叠查看。
         let thinkingText = "";
+        let thinkingAttemptStart = 0;
         let timeout;
         const arm = () => {
           clearTimeout(timeout);
@@ -286,6 +288,7 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
           if (mode !== "chat") return;
           try {
             if (event.type === "message_start") {
+              thinkingAttemptStart = thinkingText.length;
               if (onEvent && event.message?.role === "assistant") onEvent({ type: "message_start" });
             } else if (event.type === "message_update") {
               const inner = event.assistantMessageEvent;
@@ -295,6 +298,12 @@ export async function createPi(flow, settings = new ModelSettings(join(root, ".l
               } else if (onEvent && inner?.type === "text_delta" && inner.delta) {
                 onEvent({ type: "text", delta: inner.delta });
               }
+            } else if (onEvent && event.type === "auto_retry_start") {
+              // 失败的那次尝试不会留在上下文里，丢弃它这部分思考内容。
+              thinkingText = thinkingText.slice(0, thinkingAttemptStart);
+              onEvent({ type: "retry", active: true, attempt: event.attempt, maxAttempts: event.maxAttempts, delayMs: event.delayMs });
+            } else if (onEvent && event.type === "auto_retry_end") {
+              onEvent({ type: "retry", active: false, success: !!event.success, attempt: event.attempt });
             } else if (onEvent && event.type === "tool_execution_start") {
               onEvent({ type: "tool_start", name: event.toolName });
             } else if (onEvent && event.type === "tool_execution_end") {
