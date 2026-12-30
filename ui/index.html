@@ -28,20 +28,26 @@
     </aside>
     <div class="work">
       <header>
-        <button class="icon" data-act="sidebar" aria-label="切换侧栏"><i data-i="panel"></i></button>
-        <span class="divide"></span><b>分析工作台</b>
-        <div id="crumb"></div>
-        <span class="spacer"></span>
-        <button class="view-tab" data-act="view" data-view="static" aria-pressed="true" title="右侧显示静态分析"><i data-i="layers"></i><span>静态分析</span></button>
-        <button class="view-tab" data-act="view" data-view="frida" aria-pressed="false" title="右侧显示 Frida 注入"><i data-i="spark"></i><span>Frida 注入</span></button>
-        <button class="view-tab" data-act="view" data-view="panels" aria-pressed="false" title="右侧显示全部控制面板"><i data-i="sliders"></i><span>控制面板</span></button>
-        <button class="view-tab" data-act="view" data-view="package" aria-pressed="false" title="右侧显示 MinHook 打包"><i data-i="binary"></i><span>MinHook 打包</span></button>
-        <button class="view-tab" data-act="view" data-view="records" aria-pressed="false" title="右侧显示记录与报告"><i data-i="file"></i><span>记录与报告</span></button>
-        <span class="divide"></span>
-        <button id="focus" data-act="focus" hidden></button>
-        <span class="service"><span class="green-dot"></span>本地服务在线</span>
-        <span class="divide"></span>
-        <button data-act="settings" class="pill" id="model"></button>
+        <div class="titlebar">
+          <button class="icon" data-act="sidebar" aria-label="切换侧栏"><i data-i="panel"></i></button>
+          <span class="divide"></span><b>分析工作台</b>
+          <div id="crumb"></div>
+          <span class="spacer"></span>
+          <span class="service"><span class="green-dot"></span>本地服务在线</span>
+          <span class="divide"></span>
+          <button data-act="settings" class="pill" id="model"></button>
+        </div>
+        <div class="toolbar" role="toolbar" aria-label="视图工具栏">
+          <div class="view-tabs" aria-label="视图切换">
+            <button class="view-tab" data-act="view" data-view="static" aria-pressed="true" title="右侧显示静态分析"><i data-i="layers"></i><span>静态分析</span></button>
+            <button class="view-tab" data-act="view" data-view="frida" aria-pressed="false" title="右侧显示 Frida 注入"><i data-i="spark"></i><span>Frida 注入</span></button>
+            <button class="view-tab" data-act="view" data-view="panels" aria-pressed="false" title="右侧显示全部控制面板"><i data-i="sliders"></i><span>控制面板</span></button>
+            <button class="view-tab" data-act="view" data-view="package" aria-pressed="false" title="右侧显示 MinHook 打包"><i data-i="binary"></i><span>MinHook 打包</span></button>
+            <button class="view-tab" data-act="view" data-view="records" aria-pressed="false" title="右侧显示记录与报告"><i data-i="file"></i><span>记录与报告</span></button>
+          </div>
+          <span class="spacer"></span>
+          <button id="focus" data-act="focus" hidden></button>
+        </div>
       </header>
       <main id="main"><p class="waiting">正在连接 Pi…</p></main>
     </div>
