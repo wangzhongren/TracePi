@@ -914,8 +914,9 @@ function mergeInjections(
         touched = true;
       }
   }
-  while (scripts.filter((s) => s.removedAt).length > MAX_SCRIPT_HISTORY) {
-    const index = scripts.findIndex((s) => s.removedAt);
+  // 已注册控制面板的脚本不参与历史裁剪：面板挂在脚本条目上，删掉脚本等于丢面板。
+  while (scripts.filter((s) => s.removedAt && !s.panel).length > MAX_SCRIPT_HISTORY) {
+    const index = scripts.findIndex((s) => s.removedAt && !s.panel);
     if (index < 0) break;
     scripts.splice(index, 1);
     touched = true;
@@ -1438,7 +1439,7 @@ export class Workflow {
       scripts: this.scriptList(after),
     };
   }
-  // 把正在运行的注入脚本注册为「Frida 注入」视图的控制面板：面板实时显示该脚本的日志，按钮通过 worker 调用脚本。
+  // 把正在运行的注入脚本注册为「控制面板」视图的控制面板：面板实时显示该脚本的日志，按钮通过 worker 调用脚本。
   async registerPanel(
     id: string,
     input: { scriptId?: unknown; title?: unknown; description?: unknown; buttons?: unknown },
@@ -2461,6 +2462,8 @@ export class Workflow {
         },
       ];
       await this.capture(saved, "sample").catch(() => undefined);
+      // 落盘「脚本已停止」与重连后的快照，避免下次重启再次尝试恢复已失效的脚本。
+      if (this.current?.id === id) this.save(this.current);
       return;
     }
   }
@@ -2590,6 +2593,8 @@ export class Workflow {
     if (
       next.phase === "ended" ||
       reconnected ||
+      // 注入、卸载、触发都是显式状态变更，必须立即落盘，不能等下一次采样保存。
+      typeof command === "object" ||
       ingested.changed ||
       (d.samples ?? 0) % 15 === 0 ||
       JSON.stringify(base.dynamic?.last) !== JSON.stringify(d.last)
@@ -2722,7 +2727,7 @@ export function injectionEvidence(c: Case) {
       note:
         "Frida 会话正在运行，注入已自动开启：主聊天可以编写 Frida JavaScript 程序并通过 frida_inject 注入当前进程，动态获取函数调用、入参、返回值等数据。" +
         "脚本在目标进程内运行，用 send(数据) 回传；注入后立即返回脚本编号，事件实时流式推送到工作台并保存在当前任务，保存不设条数或长度上限；" +
-        "当前轮证据摘要只带事件统计与最近 8 条预览，完整事件可用 action=events（id/offset/limit）或 reverse_evidence 的 injectionEvents 按脚本分页读取；action=unload 卸载脚本。需要控制面板（顶部「Frida 注入」按钮切换的右侧视图：实时日志与触发按钮）时，参照 templates/frida-panel.js 模板编写脚本，" +
+        "当前轮证据摘要只带事件统计与最近 8 条预览，完整事件可用 action=events（id/offset/limit）或 reverse_evidence 的 injectionEvents 按脚本分页读取；action=unload 卸载脚本。需要控制面板（顶部「控制面板」按钮切换的右侧视图：实时日志与触发按钮）时，参照 templates/frida-panel.js 模板编写脚本，" +
         "测试通过后用 action=register 注册正在运行的脚本（title、可选 description 与 buttons；需要用户输入文本的操作在按钮上声明 input，处理函数第一个参数会收到输入文本）。",
       scripts,
       events,
@@ -2970,7 +2975,7 @@ export function register(
       "Frida 观测运行中（聊天框下方「Frida」开关已打开）时，把 AI 编写的 Frida JavaScript 程序注入当前进程。事件通过流式通道实时推送并保存在当前任务，保存不设返回条数或长度上限。" +
       "action=inject 需要 script（最多 20000 字符，同时运行的脚本数量不限），注入后立即返回脚本编号（如 p1），send() 回传的数据随后实时到达；" +
       "action=events 分页读取事件（可用 id 过滤脚本，offset 指定起点，limit 指定条数，默认 50 条、最多 200 条）；action=unload 需要 id 卸载脚本；action=list 查看脚本；" +
-      "action=register 把正在运行的脚本注册为「Frida 注入」视图的控制面板：需要 id（脚本编号）、title（面板标题）、可选 description 与 buttons（[{id, label}]，id 对应模板 handlers 中的函数名，用户点击按钮时执行该函数并把结果作为日志回传）。" +
+      "action=register 把正在运行的脚本注册为「控制面板」视图的控制面板：需要 id（脚本编号）、title（面板标题）、可选 description 与 buttons（[{id, label}]，id 对应模板 handlers 中的函数名，用户点击按钮时执行该函数并把结果作为日志回传）。" +
       "控制面板脚本模板见 templates/frida-panel.js。injection.available 为 false（Frida 未运行或观测已结束）时不能注入。",
     parameters: Type.Object({
       action: Type.Optional(

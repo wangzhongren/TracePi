@@ -380,6 +380,44 @@ test("injection responses have no event cap and panels register, persist and tri
   assert.match(done.report, /"action":"status"/);
 });
 
+test("panel scripts survive script history pruning and injections are saved immediately", async () => {
+  const dir = join(temp, "history");
+  const flow = new Workflow(dir);
+  const id = randomUUID();
+  flow.current = makeCase(id, makeSample());
+  attachProbeObserver(flow);
+
+  const panelScript = await flow.injectScript(id, { source: "send({ panel: true });", purpose: "带面板脚本" });
+  assert.equal(panelScript.ok, true, panelScript.error);
+  const panelId = panelScript.id;
+  // 注入后无需等待采样或刷新，case.json 立即包含新脚本
+  const afterInject = JSON.parse(readFileSync(join(dir, id, "case.json"), "utf8"));
+  assert.equal(afterInject.injections.scripts.some((s) => s.id === panelId), true);
+  await flow.registerPanel(id, {
+    scriptId: panelId,
+    title: "保留面板",
+    buttons: [{ id: "status", label: "状态" }],
+  });
+  await flow.unloadScript(id, panelId);
+
+  // 再注入并卸载 14 个不带面板的脚本：普通脚本历史只保留最近 12 个，带面板的脚本不被裁剪
+  const removedPlain = [];
+  for (let i = 0; i < 14; i++) {
+    const plain = await flow.injectScript(id, { source: "send({ probe: " + i + " });", purpose: "普通探针" });
+    assert.equal(plain.ok, true, plain.error);
+    await flow.unloadScript(id, plain.id);
+    removedPlain.push(plain.id);
+  }
+  const scripts = flow.current.injections.scripts;
+  assert.equal(scripts.some((s) => s.id === panelId && s.panel?.title === "保留面板"), true, "带面板的脚本不应被历史裁剪");
+  assert.equal(scripts.some((s) => s.id === removedPlain[0]), false, "最早的无面板脚本应被裁剪");
+  assert.equal(scripts.filter((s) => s.removedAt && !s.panel).length, 12);
+  assert.equal(scripts.filter((s) => s.removedAt && s.panel).length, 1);
+  const saved = JSON.parse(readFileSync(join(dir, id, "case.json"), "utf8"));
+  assert.equal(saved.injections.scripts.some((s) => s.id === panelId && s.panel && s.removedAt), true);
+  assert.equal(saved.injections.scripts.filter((s) => s.removedAt && !s.panel).length, 12);
+});
+
 test(
   "real Frida session accepts AI-written probe scripts and returns send() events",
   { skip: !existsSync(demo) },
